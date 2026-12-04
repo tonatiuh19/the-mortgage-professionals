@@ -1,4 +1,6 @@
 import React, { useEffect, useState, useCallback } from "react";
+import { optionalUsPhoneSchema } from "@/lib/phoneValidation";
+import { formatUsPhoneInput, normalizeOptionalUsPhone } from "@shared/phone";
 import { useParams, useLocation } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { format, parseISO, isToday, isTomorrow } from "date-fns";
@@ -103,10 +105,7 @@ const bookingSchema = Yup.object({
   client_email: Yup.string()
     .email("Invalid email")
     .required("Email is required"),
-  client_phone: Yup.string().matches(
-    /^[\d\s\-\(\)\+]*$/,
-    "Invalid phone number",
-  ),
+  client_phone: optionalUsPhoneSchema,
   notes: Yup.string().max(500, "Max 500 characters"),
 });
 
@@ -351,7 +350,7 @@ const SchedulerPage: React.FC = () => {
           broker_token: token || "default",
           client_name: values.client_name,
           client_email: values.client_email,
-          client_phone: values.client_phone || undefined,
+          client_phone: normalizeOptionalUsPhone(values.client_phone) ?? undefined,
           meeting_date: selectedDate,
           meeting_time: selectedTime,
           meeting_type: meetingType,
@@ -854,15 +853,23 @@ const SchedulerPage: React.FC = () => {
 
                       <div>
                         <label className="block text-sm font-medium text-foreground/80 mb-1.5">
-                          Phone
-                          {meetingType === "phone" && (
-                            <span className="text-primary ml-1">*</span>
-                          )}
+                          Phone{" "}
+                          <span className="text-muted-foreground text-xs">
+                            (optional)
+                          </span>
                         </label>
                         <div className="relative">
                           <Phone className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                           <Input
                             {...formik.getFieldProps("client_phone")}
+                            onChange={(e) =>
+                              formik.setFieldValue(
+                                "client_phone",
+                                formatUsPhoneInput(e.target.value),
+                              )
+                            }
+                            inputMode="tel"
+                            autoComplete="tel"
                             type="tel"
                             placeholder="(555) 000-0000"
                             className="pl-9"
@@ -874,6 +881,11 @@ const SchedulerPage: React.FC = () => {
                               {formik.errors.client_phone}
                             </p>
                           )}
+                        {meetingType === "phone" && !formik.values.client_phone && (
+                          <p className="text-muted-foreground text-xs mt-1">
+                            Add a number so we can call you — otherwise we&apos;ll email you to arrange the call.
+                          </p>
+                        )}
                       </div>
 
                       <div>

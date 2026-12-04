@@ -1,4 +1,6 @@
 import React, { useState, useEffect } from "react";
+import { optionalUsPhoneSchema } from "@/lib/phoneValidation";
+import { formatUsPhoneInput, normalizeOptionalUsPhone } from "@shared/phone";
 import { LegalAgreementNote } from "@/components/LegalLinks";
 import { motion, AnimatePresence } from "framer-motion";
 import { Link, useNavigate, useParams } from "react-router-dom";
@@ -84,7 +86,7 @@ const stepSchemas: Record<number, Yup.AnyObjectSchema> = {
     first_name: Yup.string().required("First name is required"),
     last_name: Yup.string().required("Last name is required"),
     email: Yup.string().email("Invalid email").required("Email is required"),
-    phone: Yup.string().required("Phone number is required"),
+    phone: optionalUsPhoneSchema,
     address_street: Yup.string().required("Street address is required"),
     address_city: Yup.string().required("City is required"),
     address_state: Yup.string().required("State is required"),
@@ -410,7 +412,7 @@ const ApplicationWizard = () => {
           middle_name: values.middle_name || undefined,
           last_name: values.last_name,
           email: values.email,
-          phone: values.phone,
+          phone: normalizeOptionalUsPhone(values.phone) ?? "",
           address_street: values.address_street,
           address_unit: values.address_unit || undefined,
           address_city: values.address_city,
@@ -1452,13 +1454,21 @@ const ApplicationWizard = () => {
                             />
                           </div>
                           <div className="space-y-1.5">
-                            <Label htmlFor="phone">Phone Number *</Label>
+                            <Label htmlFor="phone">
+                              Phone Number{" "}
+                              <span className="text-xs font-normal text-muted-foreground">(optional)</span>
+                            </Label>
                             <Input
                               id="phone"
                               type="tel"
+                              inputMode="tel"
+                              autoComplete="tel"
                               placeholder="(555) 000-0000"
                               className="h-12 rounded-xl"
                               {...formik.getFieldProps("phone")}
+                              onChange={(e) =>
+                                formik.setFieldValue("phone", formatUsPhoneInput(e.target.value))
+                              }
                             />
                             <FieldError
                               msg={
@@ -2159,7 +2169,7 @@ const ApplicationWizard = () => {
                                     `${formik.values.first_name} ${formik.values.last_name}`,
                                   ],
                                   ["Email", formik.values.email],
-                                  ["Phone", formik.values.phone],
+                                  ["Phone", formik.values.phone || "Not provided"],
                                   [
                                     "Address",
                                     `${formik.values.address_street}, ${formik.values.address_city}, ${formik.values.address_state} ${formik.values.address_zip}`,

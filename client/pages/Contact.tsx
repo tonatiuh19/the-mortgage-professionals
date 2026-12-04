@@ -1,4 +1,6 @@
 import React, { useState } from "react";
+import { optionalUsPhoneSchema } from "@/lib/phoneValidation";
+import { formatUsPhoneInput, normalizeOptionalUsPhone } from "@shared/phone";
 import { motion } from "framer-motion";
 import { useFormik } from "formik";
 import * as Yup from "yup";
@@ -36,9 +38,7 @@ const validationSchema = Yup.object({
   email: Yup.string()
     .email("Invalid email address")
     .required("Email is required"),
-  phone: Yup.string()
-    .matches(/^[\d\s\-().+]*$/, "Invalid phone number")
-    .nullable(),
+  phone: optionalUsPhoneSchema,
   subject: Yup.string()
     .min(3, "At least 3 characters")
     .required("Subject is required"),
@@ -70,7 +70,7 @@ const Contact: React.FC = () => {
         submitContactForm({
           name: values.name.trim(),
           email: values.email.trim().toLowerCase(),
-          phone: values.phone?.trim() || null,
+          phone: normalizeOptionalUsPhone(values.phone),
           subject: values.subject.trim(),
           message: values.message.trim(),
           sms_consent_source: "contact_form",
@@ -276,12 +276,20 @@ const Contact: React.FC = () => {
                         {/* Phone + Subject */}
                         <div className="grid gap-4 sm:grid-cols-2">
                           <div className="space-y-1.5">
-                            <Label htmlFor="phone">Phone Number</Label>
+                            <Label htmlFor="phone">
+                              Phone Number{" "}
+                              <span className="text-xs font-normal text-muted-foreground">(optional)</span>
+                            </Label>
                             <Input
                               id="phone"
                               type="tel"
+                              inputMode="tel"
+                              autoComplete="tel"
                               placeholder="(562) 000-0000"
                               {...formik.getFieldProps("phone")}
+                              onChange={(e) =>
+                                formik.setFieldValue("phone", formatUsPhoneInput(e.target.value))
+                              }
                               className={cn(
                                 formik.touched.phone &&
                                   formik.errors.phone &&

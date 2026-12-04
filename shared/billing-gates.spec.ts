@@ -75,3 +75,19 @@ describe("launch timeline (Nov 24, 2026 00:00 PT, 14-day grace, suspend at day 2
     expect(at("2026-12-20T18:00:00Z", { subscriptionStatus: "active" }).blocksCostActions).toBe(false);
   });
 });
+
+describe("Stripe status mapping (regression: expired checkout suspended the tenant)", () => {
+  const api = fs.readFileSync(path.resolve(__dirname, "../api/index.ts"), "utf8");
+  const src = /function mapStripeSubscriptionStatus\([\s\S]*?\n\}/.exec(api)?.[0] ?? "";
+  // eslint-disable-next-line no-new-func
+  const map = new Function(`${src.replace(/: string|: "active" \| "trialing" \| "past_due" \| "canceled" \| "inactive"/g, "")}; return mapStripeSubscriptionStatus;`)() as (s: string) => string;
+  it.each([
+    ["active", "active"],
+    ["trialing", "trialing"],
+    ["past_due", "past_due"],
+    ["unpaid", "past_due"],
+    ["canceled", "canceled"],
+    ["incomplete", "inactive"],
+    ["incomplete_expired", "inactive"],
+  ])("%s → %s", (stripe, app) => expect(map(stripe)).toBe(app));
+});

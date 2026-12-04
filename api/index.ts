@@ -8577,7 +8577,8 @@ const handleCreateLoan: RequestHandler = async (req, res) => {
       clientId = existingClients[0].id;
       // Update client info
       await connection.query(
-        `UPDATE clients SET first_name=?, middle_name=?, last_name=?, phone=?,
+        `UPDATE clients SET first_name=?, middle_name=?, last_name=?,
+          phone=COALESCE(?, phone), -- optional on public forms: never erase a phone on file
           address_street=?, address_unit=?, address_city=?, address_state=?, address_zip=?,
           assigned_broker_id=? WHERE id=? AND tenant_id=?`,
         [
@@ -8828,7 +8829,8 @@ const handlePublicApply: RequestHandler = async (req, res) => {
     if (existingClients.length > 0) {
       clientId = existingClients[0].id;
       await connection.query(
-        `UPDATE clients SET first_name=?, middle_name=?, last_name=?, phone=?,
+        `UPDATE clients SET first_name=?, middle_name=?, last_name=?,
+          phone=COALESCE(?, phone), -- optional on public forms: never erase a phone on file
           address_street=?, address_unit=?, address_city=?, address_state=?, address_zip=?,
           employment_status=?, income_type=?, annual_income=?, credit_score=?,
           citizenship_status=?,
@@ -27439,7 +27441,11 @@ function mapStripeSubscriptionStatus(
   const s = status.toLowerCase();
   if (s === "active") return "active";
   if (s === "trialing") return "trialing";
-  if (s === "canceled" || s === "incomplete_expired") return "canceled";
+  if (s === "canceled") return "canceled";
+  // incomplete_expired = the first invoice was never paid (abandoned checkout).
+  // It never became a subscription, so it must not read as a cancellation —
+  // that skipped the onboarding grace and suspended the tenant instantly.
+  if (s === "incomplete_expired") return "inactive";
   if (s === "past_due" || s === "unpaid") return "past_due";
   if (s === "incomplete") return "inactive";
   return "inactive";

@@ -1,4 +1,10 @@
 import { useState, useEffect } from "react";
+import {
+  US_PHONE_ERROR,
+  formatUsPhoneInput,
+  isValidOptionalUsPhone,
+  normalizeOptionalUsPhone,
+} from "@shared/phone";
 import { useNavigate } from "react-router-dom";
 import {
   ChevronRight,
@@ -52,23 +58,34 @@ export default function Index() {
   const [smsConsent, setSmsConsent] =
     useState<SmsConsentValue>(EMPTY_SMS_CONSENT);
 
+  const [phoneError, setPhoneError] = useState<string | null>(null);
+
   const handleFormChange = (
     e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>,
   ) => {
     const { name, value } = e.target;
-    setFormData((prev) => ({ ...prev, [name]: value }));
+    if (name === "phone") setPhoneError(null);
+    setFormData((prev) => ({
+      ...prev,
+      [name]: name === "phone" ? formatUsPhoneInput(value) : value,
+    }));
   };
 
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isValidOptionalUsPhone(formData.phone)) {
+      setPhoneError(US_PHONE_ERROR);
+      return;
+    }
+    const phone = normalizeOptionalUsPhone(formData.phone);
     setIsSubmitting(true);
     const result = await dispatch(
       submitContactForm({
         name: formData.name,
         email: formData.email,
-        phone: formData.phone,
+        phone,
         subject: `Pre-Approval Request – ${formData.loanType.toUpperCase()} Loan`,
-        message: `I'm interested in a ${formData.loanType} loan and would like a free consultation. Please contact me at ${formData.phone}.`,
+        message: `I'm interested in a ${formData.loanType} loan and would like a free consultation. Please contact me at ${phone ?? formData.email}.`,
         sms_consent_source: "home_lead_form",
         ...smsConsent,
       }),
@@ -80,6 +97,7 @@ export default function Index() {
         description: `Thank you, ${formData.name}. We'll be in touch shortly.`,
       });
       setFormData({ name: "", email: "", phone: "", loanType: "conventional" });
+      setPhoneError(null);
       setSmsConsent(EMPTY_SMS_CONSENT);
       setShowLeadForm(false);
     } else {
@@ -586,17 +604,26 @@ export default function Index() {
 
               <div>
                 <label className="block text-sm font-semibold text-[#0A2F52] mb-2">
-                  Phone Number
+                  Phone Number{" "}
+                  <span className="text-xs font-normal text-[#6B7280]">(optional)</span>
                 </label>
                 <input
                   type="tel"
                   name="phone"
+                  inputMode="tel"
+                  autoComplete="tel"
                   value={formData.phone}
                   onChange={handleFormChange}
                   placeholder="(555) 000-0000"
-                  required
-                  className="w-full px-4 py-3 rounded-lg border-2 border-[#E5E7EB] focus:border-amber-500 focus:outline-none bg-white text-[#1F2933] placeholder-[#9CA3AF]"
+                  aria-invalid={!!phoneError}
+                  aria-describedby={phoneError ? "home-phone-error" : undefined}
+                  className={`w-full px-4 py-3 rounded-lg border-2 ${phoneError ? "border-red-500" : "border-[#E5E7EB]"} focus:border-amber-500 focus:outline-none bg-white text-[#1F2933] placeholder-[#9CA3AF]`}
                 />
+                {phoneError && (
+                  <p id="home-phone-error" className="mt-1 text-xs text-red-700">
+                    {phoneError}
+                  </p>
+                )}
               </div>
 
               <div>
