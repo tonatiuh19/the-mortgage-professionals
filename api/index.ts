@@ -18,7 +18,10 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import path from "path";
 import { ImapFlow } from "imapflow";
-import Ably from "ably";
+import {
+  createHttpClient as createAblyHttpClient,
+  type PubSubHttpClient,
+} from "@ably/pubsub-server";
 import helmet from "helmet";
 import type { PoolConnection } from "mysql2/promise";
 import { deflateSync, inflateSync } from "zlib";
@@ -169,10 +172,10 @@ if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN) {
 }
 
 // Initialize Ably REST client (for publishing messages from the server)
-let ablyClient: Ably.Rest | null = null;
+let ablyClient: PubSubHttpClient | null = null;
 if (process.env.ABLY_API_KEY) {
   try {
-    ablyClient = new Ably.Rest({ key: process.env.ABLY_API_KEY });
+    ablyClient = createAblyHttpClient({ key: process.env.ABLY_API_KEY });
     console.log("✅ Ably client initialized successfully");
   } catch (error) {
     console.warn("⚠️  Warning: Failed to initialize Ably client:", error);
@@ -183,10 +186,21 @@ if (process.env.ABLY_API_KEY) {
   );
 }
 
+const ABLY_PUBLISH_TIMEOUT_MS = 4_000;
+
 async function publishToAbly(channel: string, event: string, data: unknown) {
   if (!ablyClient) return;
   try {
-    await ablyClient.channels.get(channel).publish(event, data);
+    // Never let a slow Ably call hold a Twilio webhook / API response.
+    await Promise.race([
+      ablyClient.channels.get(channel).publish(event, data),
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error("Ably publish timeout")),
+          ABLY_PUBLISH_TIMEOUT_MS,
+        ),
+      ),
+    ]);
   } catch (err) {
     console.error("❌ Ably publish error:", err);
   }
@@ -34151,7 +34165,8 @@ const handleAblyToken: RequestHandler = async (req, res) => {
   }
   try {
     const brokerId = (req as any).brokerId;
-    const tokenRequest = await (ablyClient as any).auth.requestToken({
+    // Browser (device) tokens: clientId is required on MAU-billed accounts.
+    const tokenRequest = await ablyClient.auth.requestToken({
       clientId: `broker-${brokerId}`,
       capability: {
         "conversation:*": ["subscribe"],

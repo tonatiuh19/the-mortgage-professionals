@@ -1,5 +1,8 @@
 import React, { useEffect, useState, useRef } from "react";
-import * as AblyLib from "ably";
+import type {
+  RealtimeChannel as AblyRealtimeChannel,
+  InboundMessage as AblyMessage,
+} from "@ably/pubsub-device";
 import { getSharedAblyClient } from "@/lib/ably-client";
 import { useFormik } from "formik";
 import * as Yup from "yup";
@@ -527,8 +530,8 @@ const Conversations = () => {
 
   // Real-time updates via Ably
   useEffect(() => {
-    let allChannel: AblyLib.RealtimeChannel | null = null;
-    let voicemailChannel: AblyLib.RealtimeChannel | null = null;
+    let allChannel: AblyRealtimeChannel | null = null;
+    let voicemailChannel: AblyRealtimeChannel | null = null;
 
     const connect = async () => {
       try {
@@ -619,7 +622,7 @@ const Conversations = () => {
         });
         // Voicemail landed / got its transcript / was heard → refresh the open thread.
         voicemailChannel = ablyClient.channels.get("voice:voicemail");
-        const refreshIfOpen = (msg: AblyLib.Message) => {
+        const refreshIfOpen = (msg: AblyMessage) => {
           const { conversationId } = (msg.data ?? {}) as {
             conversationId?: string;
           };
@@ -656,7 +659,7 @@ const Conversations = () => {
   useEffect(() => {
     if (!currentThread?.conversation_id) return;
 
-    let convChannel: AblyLib.RealtimeChannel | null = null;
+    let convChannel: AblyRealtimeChannel | null = null;
     let mounted = true; // Guard: detect if cleanup ran before async subscribe completed
     const convId = currentThread.conversation_id;
 

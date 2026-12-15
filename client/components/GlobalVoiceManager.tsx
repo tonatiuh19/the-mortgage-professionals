@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useCallback, useState } from "react";
 import { Device, Call } from "@twilio/voice-sdk";
-import * as AblyLib from "ably";
+import type {
+  RealtimeChannel as AblyRealtimeChannel,
+  InboundMessage as AblyMessage,
+} from "@ably/pubsub-device";
 import { getSharedAblyClient } from "@/lib/ably-client";
 import { Phone, PhoneOff, PhoneIncoming } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -302,10 +305,10 @@ const GlobalVoiceManager: React.FC = () => {
   // Also subscribe to voice:voicemail for toast alerts when a new VM lands.
   useEffect(() => {
     if (!sessionToken) return;
-    let incomingChannel: AblyLib.RealtimeChannel | null = null;
-    let voicemailChannel: AblyLib.RealtimeChannel | null = null;
-    let onNewVoicemail: ((msg: AblyLib.Message) => void) | null = null;
-    let onTranscribed: ((msg: AblyLib.Message) => void) | null = null;
+    let incomingChannel: AblyRealtimeChannel | null = null;
+    let voicemailChannel: AblyRealtimeChannel | null = null;
+    let onNewVoicemail: ((msg: AblyMessage) => void) | null = null;
+    let onTranscribed: ((msg: AblyMessage) => void) | null = null;
 
     const connect = async () => {
       try {
