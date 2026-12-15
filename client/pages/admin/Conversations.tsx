@@ -72,6 +72,13 @@ import ClientDetailPanel from "@/components/ClientDetailPanel";
 import BrokerDetailPanel from "@/components/BrokerDetailPanel";
 import SaveAsTemplateDialog from "@/components/SaveAsTemplateDialog";
 import PhoneNumbersPanel from "@/components/PhoneNumbersPanel";
+import {
+  VoicemailBadge,
+  VoicemailTranscript,
+  CallStatusChip,
+} from "@/components/voice/VoicemailParts";
+import { markVoicemailHeard } from "@/store/slices/phoneLinesSlice";
+import { LIVE_CALL_RECORDING_ENABLED } from "@shared/phone-lines";
 import { PageHeader } from "@/components/layout/PageHeader";
 import NewConversationWizard from "@/components/NewConversationWizard";
 import PhoneLink from "@/components/PhoneLink";
@@ -521,6 +528,7 @@ const Conversations = () => {
   // Real-time updates via Ably
   useEffect(() => {
     let allChannel: AblyLib.RealtimeChannel | null = null;
+    let voicemailChannel: AblyLib.RealtimeChannel | null = null;
 
     const connect = async () => {
       try {
@@ -609,6 +617,22 @@ const Conversations = () => {
             );
           }
         });
+        // Voicemail landed / got its transcript / was heard → refresh the open thread.
+        voicemailChannel = ablyClient.channels.get("voice:voicemail");
+        const refreshIfOpen = (msg: AblyLib.Message) => {
+          const { conversationId } = (msg.data ?? {}) as {
+            conversationId?: string;
+          };
+          if (
+            conversationId &&
+            currentThreadRef.current?.conversation_id === conversationId
+          ) {
+            dispatch(fetchConversationMessages({ conversationId }));
+          }
+        };
+        voicemailChannel.subscribe("new", refreshIfOpen);
+        voicemailChannel.subscribe("transcribed", refreshIfOpen);
+        voicemailChannel.subscribe("heard", refreshIfOpen);
       } catch {
         // Real-time unavailable — graceful degradation
       }
@@ -619,6 +643,9 @@ const Conversations = () => {
     return () => {
       // Only detach event listeners — keep the shared connection alive
       allChannel?.unsubscribe();
+      voicemailChannel?.unsubscribe("new");
+      voicemailChannel?.unsubscribe("transcribed");
+      voicemailChannel?.unsubscribe("heard");
     };
   }, [dispatch, sessionToken, toast, currentUser?.id, threadsFilters]);
 
@@ -666,12 +693,17 @@ const Conversations = () => {
     const MAX_POLLS = 18; // 18 × 10s = 3 minutes
 
     // Find call messages that have a CallSid but no recording URL yet
-    const pending = messages.filter(
-      (m) =>
-        m.communication_type === "call" &&
-        m.external_id &&
-        !(m as any).recording_url,
-    );
+    // Live calls aren't recorded (voicemail only), so only legacy rows can
+    // still be waiting for a recording.
+    const pending = LIVE_CALL_RECORDING_ENABLED
+      ? messages.filter(
+          (m) =>
+            m.communication_type === "call" &&
+            m.external_id &&
+            !(m as any).recording_url &&
+            !(m as any).is_voicemail,
+        )
+      : [];
 
     if (pending.length === 0) return;
 
@@ -2077,49 +2109,40 @@ const Conversations = () => {
                                   /* ✅ Recording is ready */
                                   <div className="flex flex-col gap-2 min-w-[240px]">
                                     {(message as any).is_voicemail ? (
-                                      <div
-                                        className={cn(
-                                          "inline-flex items-center gap-1.5 self-start text-[10px] font-semibold uppercase tracking-wide rounded-full px-2 py-0.5",
-                                          isOutbound
-                                            ? "bg-amber-400/20 text-amber-200"
-                                            : "bg-amber-100 text-amber-700",
-                                        )}
-                                      >
-                                        <Voicemail className="h-3 w-3" />
-                                        Voicemail
-                                      </div>
+                                      <VoicemailBadge
+                                        commId={Number(message.id)}
+                                        heardAt={
+                                          (message as any).voicemail_heard_at
+                                        }
+                                        afterHours={String(
+                                          message.body ?? "",
+                                        ).includes("After-hours")}
+                                        onDark={isOutbound}
+                                      />
                                     ) : null}
                                     <p className="leading-relaxed text-sm">
                                       {message.body}
                                     </p>
-                                    {(message as any).is_voicemail &&
-                                    (message as any).voicemail_transcription ? (
-                                      <div
-                                        className={cn(
-                                          "rounded-lg px-2.5 py-2 text-xs italic leading-relaxed",
-                                          isOutbound
-                                            ? "bg-white/10 text-white/85"
-                                            : "bg-amber-50 text-amber-900 border border-amber-200",
-                                        )}
-                                      >
-                                        “
-                                        {
+                                    {(message as any).is_voicemail ? (
+                                      <VoicemailTranscript
+                                        commId={Number(message.id)}
+                                        text={
                                           (message as any)
                                             .voicemail_transcription
                                         }
-                                        ”
-                                      </div>
-                                    ) : (message as any).is_voicemail ? (
-                                      <div
-                                        className={cn(
-                                          "text-[11px] italic",
-                                          isOutbound
-                                            ? "text-white/60"
-                                            : "text-muted-foreground",
-                                        )}
-                                      >
-                                        Transcription pending…
-                                      </div>
+                                        status={
+                                          (message as any).transcript_status ??
+                                          ((message as any)
+                                            .voicemail_transcription
+                                            ? "completed"
+                                            : null)
+                                        }
+                                        language={
+                                          (message as any).transcript_language
+                                        }
+                                        canRetry={canManageBlockedNumbers}
+                                        onDark={isOutbound}
+                                      />
                                     ) : null}
                                     {/* token query param required — <audio> can't send Authorization header */}
                                     <audio
@@ -2132,6 +2155,17 @@ const Conversations = () => {
                                           : "light",
                                       }}
                                       src={`/api/voice/recording/${message.external_id}?token=${encodeURIComponent(sessionToken ?? "")}`}
+                                      onPlay={() => {
+                                        if (
+                                          (message as any).is_voicemail &&
+                                          !(message as any).voicemail_heard_at
+                                        )
+                                          dispatch(
+                                            markVoicemailHeard(
+                                              Number(message.id),
+                                            ),
+                                          );
+                                      }}
                                     />
                                     <a
                                       href={`/api/voice/recording/${message.external_id}?download=1&token=${encodeURIComponent(sessionToken ?? "")}`}
@@ -2151,6 +2185,20 @@ const Conversations = () => {
                                     </a>
                                   </div>
                                 ) : message.communication_type === "call" &&
+                                  !(message as any).recording_url &&
+                                  (message as any).call_status ? (
+                                  /* 📞 Call outcome (live calls aren't recorded) */
+                                  <div className="flex flex-col gap-1.5 min-w-[180px]">
+                                    <CallStatusChip
+                                      status={(message as any).call_status}
+                                      onDark={isOutbound}
+                                    />
+                                    <p className="leading-relaxed text-sm">
+                                      {message.body}
+                                    </p>
+                                  </div>
+                                ) : LIVE_CALL_RECORDING_ENABLED &&
+                                  message.communication_type === "call" &&
                                   message.external_id &&
                                   !(message as any).recording_url &&
                                   (message as any).delivery_status !==

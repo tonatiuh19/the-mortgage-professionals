@@ -1,7 +1,10 @@
 /**
- * PhoneNumbersPanel — full-height side-sheet for managing Twilio phone numbers.
- * Replaces the old Dialog so the list can grow to hundreds of numbers without
- * clipping or scroll issues.
+ * PhoneNumbersPanel — full-height side-sheet for the phone system.
+ *
+ * Tabs:
+ *  - "Main line" (default): the office phone line — setup health, ring group,
+ *    call handling, business hours and greetings (client/components/phone-lines).
+ *  - "Numbers": the raw Twilio number list with assign/configure actions.
  */
 import React, { useEffect, useState, useCallback } from "react";
 import {
@@ -14,7 +17,11 @@ import {
   UserPlus,
   MessageSquare,
   X,
+  Star,
+  ListTree,
 } from "lucide-react";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import MainLinePanel from "@/components/phone-lines/MainLinePanel";
 import {
   Sheet,
   SheetContent,
@@ -85,6 +92,7 @@ const PhoneNumbersPanel: React.FC<PhoneNumbersPanelProps> = ({
   const [configuringSid, setConfiguringSid] = useState<string | null>(null);
   const [assigningSid, setAssigningSid] = useState<string | null>(null);
   const [isSyncingCallSetup, setIsSyncingCallSetup] = useState(false);
+  const [tab, setTab] = useState<"main" | "numbers">("main");
 
   // ── Data fetching ──────────────────────────────────────────────────────────
 
@@ -104,15 +112,17 @@ const PhoneNumbersPanel: React.FC<PhoneNumbersPanelProps> = ({
   }, [dispatch]);
 
   useEffect(() => {
-    if (isOpen) loadPhoneNumbers();
-  }, [isOpen, loadPhoneNumbers]);
+    if (isOpen && tab === "numbers") loadPhoneNumbers();
+  }, [isOpen, tab, loadPhoneNumbers]);
 
   // ── Actions ────────────────────────────────────────────────────────────────
 
   const assignNumber = async (sid: string, brokerId: number | null) => {
     setAssigningSid(sid);
     try {
-      const data = await dispatch(assignPhoneNumber({ sid, brokerId })).unwrap();
+      const data = await dispatch(
+        assignPhoneNumber({ sid, brokerId }),
+      ).unwrap();
       if (data.success) {
         toast({
           title: "Routing updated",
@@ -207,137 +217,180 @@ const PhoneNumbersPanel: React.FC<PhoneNumbersPanelProps> = ({
         side="right"
         className="w-full sm:max-w-2xl flex flex-col gap-0 p-0 overflow-hidden"
       >
-        {/* ── Sticky header ── */}
-        <div className="flex-shrink-0 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60 px-6 py-4 space-y-4">
-          <SheetHeader className="pb-0">
-            <div className="flex items-center justify-between">
-              <SheetTitle className="flex items-center gap-2 text-base">
-                <div className="p-1.5 rounded-lg bg-primary/10">
-                  <Phone className="h-4 w-4 text-primary" />
-                </div>
-                Phone Numbers & Routing
-              </SheetTitle>
-              <button
-                onClick={onClose}
-                className="rounded-sm opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
+        <Tabs
+          value={tab}
+          onValueChange={(v) => setTab(v as "main" | "numbers")}
+          className="flex flex-1 min-h-0 flex-col"
+        >
+          {/* ── Sticky header ── */}
+          <div className="flex-shrink-0 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60 px-4 sm:px-6 py-4 space-y-4">
+            <SheetHeader className="pb-0">
+              <div className="flex items-center justify-between">
+                <SheetTitle className="flex items-center gap-2 text-base">
+                  <div className="p-1.5 rounded-lg bg-primary/10">
+                    <Phone className="h-4 w-4 text-primary" />
+                  </div>
+                  Phone Lines & Routing
+                </SheetTitle>
+                <button
+                  onClick={onClose}
+                  className="rounded-sm opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2"
+                >
+                  <X className="h-4 w-4" />
+                  <span className="sr-only">Close</span>
+                </button>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {tab === "main"
+                  ? "Set up the office line: who rings, when you're open, and what callers hear."
+                  : "Configure which Twilio numbers are active and who answers inbound calls."}
+              </p>
+            </SheetHeader>
+
+            <TabsList className="grid w-full grid-cols-2">
+              <TabsTrigger value="main" className="gap-1.5 text-xs sm:text-sm">
+                <Star className="h-3.5 w-3.5" />
+                Main line
+              </TabsTrigger>
+              <TabsTrigger
+                value="numbers"
+                className="gap-1.5 text-xs sm:text-sm"
               >
-                <X className="h-4 w-4" />
-                <span className="sr-only">Close</span>
-              </button>
-            </div>
-            <p className="text-xs text-muted-foreground">
-              Configure which Twilio numbers are active and who answers inbound
-              calls.
-            </p>
-          </SheetHeader>
+                <ListTree className="h-3.5 w-3.5" />
+                Numbers (advanced)
+              </TabsTrigger>
+            </TabsList>
 
-          {/* How routing works */}
-          <div className="rounded-lg bg-primary/5 border border-primary/20 p-3 text-xs text-primary space-y-1">
-            <p className="font-semibold flex items-center gap-1.5">
-              <Users className="h-3.5 w-3.5" />
-              How inbound call routing works
-            </p>
-            <p>
-              <span className="font-medium">Shared (All Mortgage Bankers)</span>{" "}
-              — rings every available banker simultaneously; first to answer
-              wins.
-            </p>
-            <p>
-              <span className="font-medium">Personal Line</span> — rings only
-              the assigned banker exclusively, even if others are available.
-            </p>
-          </div>
+            {tab === "numbers" && (
+              <>
+                {/* How routing works */}
+                <div className="rounded-lg bg-primary/5 border border-primary/20 p-3 text-xs text-primary space-y-1">
+                  <p className="font-semibold flex items-center gap-1.5">
+                    <Users className="h-3.5 w-3.5" />
+                    How inbound call routing works
+                  </p>
+                  <p>
+                    <span className="font-medium">
+                      Shared (All Mortgage Bankers)
+                    </span>{" "}
+                    — rings every available banker simultaneously; first to
+                    answer wins.
+                  </p>
+                  <p>
+                    <span className="font-medium">Personal Line</span> — rings
+                    only the assigned banker exclusively, even if others are
+                    available.
+                  </p>
+                </div>
 
-          {/* Action bar */}
-          <div className="flex items-center gap-2 flex-wrap">
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-8 gap-1.5 text-xs"
-              onClick={loadPhoneNumbers}
-              disabled={isLoadingNumbers}
-            >
-              <RefreshCw
-                className={cn(
-                  "h-3.5 w-3.5",
-                  isLoadingNumbers && "animate-spin",
-                )}
-              />
-              Refresh
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-8 gap-1.5 text-xs"
-              onClick={syncCallSetup}
-              disabled={isSyncingCallSetup}
-            >
-              {isSyncingCallSetup ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Zap className="h-3.5 w-3.5 text-primary" />
-              )}
-              {isSyncingCallSetup ? "Syncing…" : "Sync Voice Config"}
-            </Button>
-            <TooltipProvider delayDuration={300}>
-              <Tooltip>
-                <TooltipTrigger asChild>
+                {/* Action bar */}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-8 gap-1.5 text-xs"
+                    onClick={loadPhoneNumbers}
+                    disabled={isLoadingNumbers}
+                  >
+                    <RefreshCw
+                      className={cn(
+                        "h-3.5 w-3.5",
+                        isLoadingNumbers && "animate-spin",
+                      )}
+                    />
+                    Refresh
+                  </Button>
                   <Button
                     size="sm"
-                    className="h-8 gap-1.5 text-xs bg-primary hover:bg-primary/90 ml-auto"
-                    onClick={() => configureNumber("all")}
-                    disabled={isConfiguringAll || isLoadingNumbers}
+                    variant="outline"
+                    className="h-8 gap-1.5 text-xs"
+                    onClick={syncCallSetup}
+                    disabled={isSyncingCallSetup}
                   >
-                    {isConfiguringAll ? (
+                    {isSyncingCallSetup ? (
                       <RefreshCw className="h-3.5 w-3.5 animate-spin" />
                     ) : (
-                      <Zap className="h-3.5 w-3.5" />
+                      <Zap className="h-3.5 w-3.5 text-primary" />
                     )}
-                    Configure All Webhooks
+                    {isSyncingCallSetup ? "Syncing…" : "Sync Voice Config"}
                   </Button>
-                </TooltipTrigger>
-                <TooltipContent
-                  side="bottom"
-                  className="max-w-[260px] text-xs text-center"
-                >
-                  Sets the Voice & SMS webhook URLs on every Twilio number to
-                  point at this server. Run this when numbers show an amber
-                  warning, or after deploying to a new domain.
-                </TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
-          </div>
-        </div>
-
-        {/* ── Scrollable number list ── */}
-        <ScrollArea className="flex-1 min-h-0">
-          <div className="px-6 py-4 space-y-3 pb-8">
-            {isLoadingNumbers ? (
-              <div className="flex items-center justify-center py-20">
-                <div className="flex flex-col items-center gap-3 text-muted-foreground">
-                  <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
-                  <p className="text-sm">Loading numbers…</p>
+                  <TooltipProvider delayDuration={300}>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button
+                          size="sm"
+                          className="h-8 gap-1.5 text-xs bg-primary hover:bg-primary/90 ml-auto"
+                          onClick={() => configureNumber("all")}
+                          disabled={isConfiguringAll || isLoadingNumbers}
+                        >
+                          {isConfiguringAll ? (
+                            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Zap className="h-3.5 w-3.5" />
+                          )}
+                          Configure All Webhooks
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent
+                        side="bottom"
+                        className="max-w-[260px] text-xs text-center"
+                      >
+                        Sets the Voice & SMS webhook URLs on every Twilio number
+                        to point at this server. Run this when numbers show an
+                        amber warning, or after deploying to a new domain.
+                      </TooltipContent>
+                    </Tooltip>
+                  </TooltipProvider>
                 </div>
-              </div>
-            ) : phoneNumbers.length === 0 ? (
-              <div className="text-center py-20 text-muted-foreground text-sm">
-                No phone numbers found on your Twilio account.
-              </div>
-            ) : (
-              phoneNumbers.map((num) => (
-                <NumberCard
-                  key={num.sid}
-                  num={num}
-                  brokerOptions={brokerOptions}
-                  assigningSid={assigningSid}
-                  configuringSid={configuringSid}
-                  onAssign={assignNumber}
-                  onConfigure={configureNumber}
-                />
-              ))
+              </>
             )}
           </div>
-        </ScrollArea>
+
+          {/* ── Main line ── */}
+          <TabsContent
+            value="main"
+            className="mt-0 flex-1 min-h-0 overflow-y-auto overscroll-contain data-[state=inactive]:hidden"
+          >
+            <div className="px-4 sm:px-6 py-4 pb-8">
+              <MainLinePanel active={isOpen && tab === "main"} />
+            </div>
+          </TabsContent>
+
+          {/* ── Scrollable number list ── */}
+          <TabsContent
+            value="numbers"
+            className="mt-0 flex-1 min-h-0 flex flex-col data-[state=inactive]:hidden"
+          >
+            <ScrollArea className="flex-1 min-h-0">
+              <div className="px-6 py-4 space-y-3 pb-8">
+                {isLoadingNumbers ? (
+                  <div className="flex items-center justify-center py-20">
+                    <div className="flex flex-col items-center gap-3 text-muted-foreground">
+                      <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary" />
+                      <p className="text-sm">Loading numbers…</p>
+                    </div>
+                  </div>
+                ) : phoneNumbers.length === 0 ? (
+                  <div className="text-center py-20 text-muted-foreground text-sm">
+                    No phone numbers found on your Twilio account.
+                  </div>
+                ) : (
+                  phoneNumbers.map((num) => (
+                    <NumberCard
+                      key={num.sid}
+                      num={num}
+                      brokerOptions={brokerOptions}
+                      assigningSid={assigningSid}
+                      configuringSid={configuringSid}
+                      onAssign={assignNumber}
+                      onConfigure={configureNumber}
+                    />
+                  ))
+                )}
+              </div>
+            </ScrollArea>
+          </TabsContent>
+        </Tabs>
       </SheetContent>
     </Sheet>
   );

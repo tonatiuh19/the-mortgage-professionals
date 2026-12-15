@@ -33,6 +33,7 @@ import schedulerReducer from "./slices/schedulerSlice";
 import calendarEventsReducer from "./slices/calendarEventsSlice";
 import clientDetailReducer from "./slices/clientDetailSlice";
 import voiceReducer from "./slices/voiceSlice";
+import phoneLinesReducer from "./slices/phoneLinesSlice";
 import realtorProspectingReducer from "./slices/realtorProspectingSlice";
 import emailReducer from "./slices/emailSlice";
 import brokerNotificationPrefsReducer from "./slices/brokerNotificationPrefsSlice";
@@ -77,6 +78,7 @@ export const store = configureStore({
     scheduler: schedulerReducer,
     calendarEvents: calendarEventsReducer,
     voice: voiceReducer,
+    phoneLines: phoneLinesReducer,
     clientDetail: clientDetailReducer,
     realtorProspecting: realtorProspectingReducer,
     email: emailReducer,

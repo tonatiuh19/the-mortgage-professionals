@@ -98,6 +98,123 @@ components:
 
   # ─── Reusable Schemas ───────────────────────────────────────────────────────
   schemas:
+    PhoneLineMember:
+      type: object
+      properties:
+        broker_id: { type: integer }
+        name: { type: string }
+        role: { type: string }
+        voice_available: { type: boolean }
+        ring_browser: { type: boolean }
+        ring_cell: { type: boolean }
+        cell_phone: { type: string, nullable: true }
+        resolved_cell: { type: string, nullable: true }
+        notify_email: { type: boolean }
+        notify_sms: { type: boolean }
+    PhoneLine:
+      type: object
+      properties:
+        id: { type: integer }
+        e164: { type: string, example: "+15625488560" }
+        twilio_sid: { type: string, nullable: true }
+        friendly_name: { type: string }
+        line_mode: { type: string, enum: [shared, personal] }
+        owner_broker_id: { type: integer, nullable: true }
+        is_primary: { type: boolean }
+        is_active: { type: boolean }
+        ring_timeout_sec: { type: integer }
+        screen_cell_calls: { type: boolean }
+        voicemail_enabled: { type: boolean }
+        voicemail_max_seconds: { type: integer }
+        greeting_mode: { type: string, enum: [tts, audio] }
+        greeting_text_en: { type: string, nullable: true }
+        greeting_text_es: { type: string, nullable: true }
+        greeting_audio_url: { type: string, nullable: true }
+        after_hours_greeting_mode: { type: string, enum: [tts, audio] }
+        after_hours_text_en: { type: string, nullable: true }
+        after_hours_text_es: { type: string, nullable: true }
+        after_hours_audio_url: { type: string, nullable: true }
+        business_hours_enabled: { type: boolean }
+        timezone: { type: string, example: America/Los_Angeles }
+        business_hours:
+          type: object
+          description: 'mon..sun → [{ open: "09:00", close: "18:00" }]'
+          additionalProperties: true
+        holidays:
+          type: array
+          items:
+            type: object
+            properties:
+              date: { type: string, example: "2026-12-25" }
+              label: { type: string }
+        webhooks_configured_at: { type: string, format: date-time, nullable: true }
+        hours_state:
+          type: object
+          properties:
+            open: { type: boolean }
+            reason: { type: string, enum: [holiday, closed] }
+            holiday: { type: string }
+    UpdatePhoneLineRequest:
+      type: object
+      properties:
+        friendly_name: { type: string }
+        ring_timeout_sec: { type: integer, minimum: 10, maximum: 60 }
+        screen_cell_calls: { type: boolean }
+        voicemail_enabled: { type: boolean }
+        voicemail_max_seconds: { type: integer, minimum: 30, maximum: 600 }
+        greeting_mode: { type: string, enum: [tts, audio] }
+        greeting_text_en: { type: string, nullable: true, maxLength: 600 }
+        greeting_text_es: { type: string, nullable: true, maxLength: 600 }
+        after_hours_greeting_mode: { type: string, enum: [tts, audio] }
+        after_hours_text_en: { type: string, nullable: true, maxLength: 600 }
+        after_hours_text_es: { type: string, nullable: true, maxLength: 600 }
+        business_hours_enabled: { type: boolean }
+        timezone: { type: string }
+        business_hours: { type: object, additionalProperties: true }
+        holidays: { type: array, items: { type: object } }
+    PhoneLineResponse:
+      type: object
+      properties:
+        success: { type: boolean }
+        line: { $ref: "#/components/schemas/PhoneLine" }
+        url: { type: string }
+        error: { type: string }
+    ListPhoneLinesResponse:
+      type: object
+      properties:
+        success: { type: boolean }
+        lines:
+          type: array
+          items:
+            allOf:
+              - $ref: "#/components/schemas/PhoneLine"
+              - type: object
+                properties:
+                  members: { type: array, items: { $ref: "#/components/schemas/PhoneLineMember" } }
+                  twilio:
+                    type: object
+                    properties:
+                      found: { type: boolean }
+                      sid: { type: string }
+                      checks:
+                        type: object
+                        properties:
+                          voice: { type: boolean }
+                          fallback: { type: boolean }
+                          status: { type: boolean }
+                          sms: { type: boolean }
+        brokers: { type: array, items: { type: object } }
+        expected_webhooks: { type: object }
+        setup:
+          type: object
+          properties:
+            twilio_configured: { type: boolean }
+            twilio_error: { type: string, nullable: true }
+            api_key_configured: { type: boolean }
+            twiml_app_sid_pinned: { type: boolean }
+            app_url_configured: { type: boolean }
+            voicemail_transcription: { type: string, enum: [intelligence, legacy, off] }
+            cron_secret_configured: { type: boolean }
     SuccessResponse:
       type: object
       properties:
@@ -2735,10 +2852,16 @@ paths:
       tags: [Voice]
       summary: TwiML webhook for inbound calls (Twilio → server)
       description: |
-        Called by Twilio when an external caller dials a configured number.
-        Routes simultaneously to all available (voice_available=1) brokers.
-        Falls back to the assigned broker or first active broker if none is available.
-        No authentication required — called by Twilio servers.
+        Called by Twilio when an external caller dials a configured number
+        (X-Twilio-Signature validated). Routing order:
+          1. Blocked caller → <Reject reason="busy">.
+          2. Number matches an active phone_lines row (or is unknown → main line):
+             outside business hours / on a holiday → after-hours greeting + <Record>;
+             otherwise rings every member simultaneously (CRM softphone when
+             Available, plus screened cells that must press 1) for ring_timeout_sec,
+             then /voice/dial-status?line={id}. Nobody to ring → straight to voicemail.
+          3. Number assigned to a banker personally (brokers.twilio_caller_id) → legacy personal-line routing.
+        The call row is written before TwiML is returned. Live calls are not recorded.
       requestBody:
         content:
           application/x-www-form-urlencoded:
@@ -2755,6 +2878,229 @@ paths:
           content:
             text/xml:
               schema: { type: string }
+
+  /voice/phone-lines:
+    get:
+      tags: [Voice]
+      summary: List phone lines with ring group, Twilio webhook health and setup checklist (admin)
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: Lines, members, active brokers, expected webhook URLs, setup status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ListPhoneLinesResponse" }
+        "403": { description: Admin only }
+
+  /voice/phone-lines/{id}:
+    put:
+      tags: [Voice]
+      summary: Update line settings (admin)
+      description: |
+        Validated/clamped server-side: ring_timeout_sec 10–60, voicemail_max_seconds 30–600,
+        greeting text ≤600 chars, IANA timezone, business hours (≤4 windows/day, HH:MM),
+        holidays (YYYY-MM-DD). Switching a greeting to "audio" requires an uploaded file.
+        The main line can't be deactivated.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdatePhoneLineRequest" }
+      responses:
+        "200":
+          description: Updated line
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PhoneLineResponse" }
+        "400": { description: Validation error }
+        "404": { description: Line not found }
+
+  /voice/phone-lines/{id}/members:
+    put:
+      tags: [Voice]
+      summary: Replace the line's ring group (admin)
+      description: |
+        Max 25 members, deduped by broker. Cells are normalized to E.164 and may not be one of the
+        company's own Twilio lines (call loop). Members who ring on cell or get SMS alerts need a cell.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [members]
+              properties:
+                members:
+                  type: array
+                  items:
+                    type: object
+                    required: [broker_id]
+                    properties:
+                      broker_id: { type: integer }
+                      ring_browser: { type: boolean, default: true }
+                      ring_cell: { type: boolean, default: false }
+                      cell_phone: { type: string, nullable: true }
+                      notify_email: { type: boolean, default: true }
+                      notify_sms: { type: boolean, default: false }
+      responses:
+        "200": { description: "{ success, count }" }
+        "400": { description: Validation error }
+
+  /voice/phone-lines/{id}/connect:
+    post:
+      tags: [Voice]
+      summary: Point the Twilio number's webhooks at this app (admin)
+      description: |
+        Sets voiceUrl (/voice/incoming), voiceFallbackUrl (/voice/fallback), statusCallback
+        (/voice/call-status) and smsUrl (/webhooks/inbound-sms). Returns 409 when the number is
+        wired to another app/TwiML App unless take_over is true.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                take_over: { type: boolean }
+      responses:
+        "200": { description: Connected }
+        "404": { description: Line not found / number not in the Twilio account }
+        "409": { description: Number points at another app }
+
+  /voice/phone-lines/{id}/greeting:
+    post:
+      tags: [Voice]
+      summary: Upload a greeting (MP3/WAV, ≤5 MB) and switch that greeting to audio (admin)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+        - { name: kind, in: query, schema: { type: string, enum: [regular, after_hours], default: regular } }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        "200":
+          description: Updated line + public URL
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PhoneLineResponse" }
+        "400": { description: Not an MP3/WAV (bytes are sniffed) }
+        "502": { description: CDN upload failed }
+    delete:
+      tags: [Voice]
+      summary: Remove the audio greeting (back to text-to-speech) (admin)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+        - { name: kind, in: query, schema: { type: string, enum: [regular, after_hours] } }
+      responses:
+        "200": { description: Updated line }
+
+  /voice/voicemails/{id}/heard:
+    post:
+      tags: [Voice]
+      summary: Mark a voicemail as listened to
+      description: Admins/processors, line members and the assigned banker only.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        "200": { description: OK }
+        "403": { description: No access to this voicemail }
+        "404": { description: Not found }
+
+  /voice/voicemails/{id}/retranscribe:
+    post:
+      tags: [Voice]
+      summary: Finish or restart the voicemail transcript (admin)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        "200": { description: "{ success, transcript_status }" }
+
+  /voice/voicemail-intel:
+    post:
+      tags: [Voice]
+      summary: Twilio Voice Intelligence "transcript available" webhook
+      description: |
+        JSON body (transcript_sid, customer_key = "comm-{id}"). Not trusted on its own: the
+        transcript must be one we requested for that voicemail and is re-read from Twilio.
+        EN and ES transcripts are compared; the more confident one is stored, then the single
+        email/SMS alert is sent.
+      responses:
+        "204": { description: Processed / ignored }
+
+  /voice/call-status:
+    post:
+      tags: [Voice]
+      summary: Number-level call statusCallback (Twilio → server, signature validated)
+      description: Final call state; ringing/after-hours calls that ended without a voicemail become "missed".
+      responses:
+        "204": { description: OK }
+
+  /voice/fallback:
+    post:
+      tags: [Voice]
+      summary: voiceFallbackUrl — DB-free voicemail when /voice/incoming fails (signature validated)
+      responses:
+        "200":
+          description: TwiML (greeting + <Record>)
+          content:
+            text/xml:
+              schema: { type: string }
+
+  /voice/voicemail-recording:
+    post:
+      tags: [Voice]
+      summary: Voicemail recordingStatusCallback (Twilio → server, signature validated)
+      description: |
+        Idempotent per RecordingSid. Ignores <2 s recordings and non-api.twilio.com URLs.
+        Stores the voicemail, updates the call row, sends a realtime event + in-app bell, starts
+        transcription, and sends one email/SMS alert (immediately if no transcript is coming).
+        Returns 500 on failure so Twilio retries.
+      parameters:
+        - { name: line, in: query, schema: { type: integer } }
+        - { name: from, in: query, schema: { type: string } }
+        - { name: to, in: query, schema: { type: string } }
+        - { name: call, in: query, schema: { type: string }, description: Parent CallSid }
+        - { name: ah, in: query, schema: { type: string, enum: ["0", "1"] }, description: After hours }
+        - { name: lt, in: query, schema: { type: string }, description: "1 = legacy Twilio transcription requested" }
+      responses:
+        "204": { description: Stored / ignored }
+        "500": { description: Retry }
+
+  /cron/voice-sweep:
+    get:
+      tags: [Voice]
+      summary: Voice maintenance sweep (CRON_SECRET) — run every 5 minutes
+      description: |
+        Finishes stuck transcripts (gives up after 20 min), sends voicemail alerts that never went out,
+        imports <Record> recordings from the last 24 h that Twilio has but the DB doesn't (lost webhooks),
+        and prunes webhook receipts older than 30 days.
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200": { description: "{ success, finished, gaveUp, alerted, recovered, pruned }" }
+        "401": { description: Bad cron secret }
+    post:
+      tags: [Voice]
+      summary: Same as GET
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200": { description: OK }
 
   /voice/availability:
     post:
@@ -2882,17 +3228,6 @@ paths:
           content:
             text/xml:
               schema: { type: string }
-
-  /voice/voicemail-recording:
-    post:
-      tags: [Voice]
-      summary: Twilio recordingStatusCallback for the voicemail Record verb
-      description: |
-        Inserts a new communications row with is_voicemail = 1 and broadcasts
-        an Ably event. No authentication required — called by Twilio servers.
-      responses:
-        "204":
-          description: Recording stored
 
   /voice/voicemail-transcription:
     post:

@@ -2313,11 +2313,28 @@ async function sendSMSMessage(
 let _sharedVoiceNumberCache: { value: string | null; at: number } | null = null;
 
 async function getSharedVoiceNumber(): Promise<string | null> {
-  if (!twilioClient) return null;
   const now = Date.now();
   if (_sharedVoiceNumberCache && now - _sharedVoiceNumberCache.at < 60_000) {
     return _sharedVoiceNumberCache.value;
   }
+  // The configured main line (phone_lines.is_primary) is the office caller ID —
+  // a DB lookup, so it doesn't depend on the Twilio REST client.
+  try {
+    const [primaryRows] = await pool.query<RowDataPacket[]>(
+      `SELECT e164 FROM phone_lines
+       WHERE tenant_id = ? AND is_primary = 1 AND is_active = 1 AND removed_at IS NULL
+       LIMIT 1`,
+      [MORTGAGE_TENANT_ID],
+    );
+    if (primaryRows[0]?.e164) {
+      const value = String(primaryRows[0].e164);
+      _sharedVoiceNumberCache = { value, at: now };
+      return value;
+    }
+  } catch (err) {
+    console.warn("getSharedVoiceNumber primary-line lookup failed:", err);
+  }
+  if (!twilioClient) return null;
   try {
     // Collect all SIDs AND phone numbers exclusively assigned to individual brokers
     // (mirrors getSharedSmsNumber — must filter by both to avoid returning a broker's
@@ -33758,14 +33775,33 @@ function isValidTwilioRequest(
 ): boolean {
   const authToken = process.env.TWILIO_AUTH_TOKEN;
   if (!authToken) return process.env.NODE_ENV !== "production";
+  const signature = (req.headers["x-twilio-signature"] as string) ?? "";
+  if (!signature) return false;
   const host = req.headers["x-forwarded-host"] || req.headers.host;
-  const base = readAppUrlEnv(process.env.APP_URL) || `https://${host}`;
-  return twilio.validateRequest(
-    authToken,
-    (req.headers["x-twilio-signature"] as string) ?? "",
-    explicitUrl || `${base}${req.originalUrl}`,
-    req.body as Record<string, any>,
-  );
+  // Twilio signs the exact URL it was given. Callbacks may have been built
+  // from APP_URL, BASE_URL or the request host, so accept any of them — a
+  // forged request still needs the auth token to produce a valid signature.
+  const candidates = new Set<string>();
+  if (explicitUrl) candidates.add(explicitUrl);
+  for (const base of [
+    readAppUrlEnv(process.env.APP_URL),
+    readAppUrlEnv(process.env.BASE_URL),
+    host ? `https://${host}` : null,
+  ]) {
+    if (base) candidates.add(`${base.replace(/\/+$/, "")}${req.originalUrl}`);
+  }
+  for (const url of candidates) {
+    if (
+      twilio.validateRequest(
+        authToken,
+        signature,
+        url,
+        req.body as Record<string, any>,
+      )
+    )
+      return true;
+  }
+  return false;
 }
 
 /** Cron auth: a missing CRON_SECRET locks the route in production. */
@@ -36238,6 +36274,2105 @@ const handleGetConversationStats: RequestHandler = async (req, res) => {
 };
 
 
+// ── Phone lines helpers (inlined for Vercel serverless) ─────────────────────
+// Source of truth: shared/phone-lines.ts — keep in sync. (phoneLast10 → plPhoneLast10
+// here because api/index.ts already has a different phoneLast10.)
+type WeekdayKey = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+const WEEKDAY_KEYS: WeekdayKey[] = [
+  "mon",
+  "tue",
+  "wed",
+  "thu",
+  "fri",
+  "sat",
+  "sun",
+];
+
+interface BusinessHoursWindow {
+  /** "HH:MM" 24h, local to the line timezone */
+  open: string;
+  close: string;
+}
+type BusinessHoursWeek = Record<WeekdayKey, BusinessHoursWindow[]>;
+interface PhoneLineHoliday {
+  /** YYYY-MM-DD in the line timezone */
+  date: string;
+  label?: string;
+}
+
+const DEFAULT_BUSINESS_HOURS: BusinessHoursWeek = {
+  mon: [{ open: "09:00", close: "18:00" }],
+  tue: [{ open: "09:00", close: "18:00" }],
+  wed: [{ open: "09:00", close: "18:00" }],
+  thu: [{ open: "09:00", close: "18:00" }],
+  fri: [{ open: "09:00", close: "18:00" }],
+  sat: [],
+  sun: [],
+};
+
+const PHONE_LINE_LIMITS = {
+  ringTimeoutMin: 10,
+  ringTimeoutMax: 60,
+  voicemailMaxSecondsMin: 30,
+  voicemailMaxSecondsMax: 600,
+  greetingTextMax: 600,
+  windowsPerDayMax: 4,
+  holidaysMax: 60,
+  greetingAudioMaxBytes: 5 * 1024 * 1024,
+} as const;
+
+const HHMM = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+function clampInt(
+  value: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  const n = typeof value === "number" ? value : parseInt(String(value), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+/** Last 10 digits — how we compare US numbers regardless of formatting. */
+function plPhoneLast10(raw: string | null | undefined): string {
+  return String(raw || "")
+    .replace(/\D/g, "")
+    .slice(-10);
+}
+
+/** Normalize a US/Canada number to E.164, or null when it isn't one. */
+function normalizeUsE164(raw: string | null | undefined): string | null {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (digits.length === 10 && /^[2-9]\d{2}[2-9]\d{6}$/.test(digits))
+    return `+1${digits}`;
+  if (digits.length === 11 && /^1[2-9]\d{2}[2-9]\d{6}$/.test(digits))
+    return `+${digits}`;
+  return null;
+}
+
+/** "(562) 548-8560" */
+function formatUsPhone(raw: string | null | undefined): string {
+  const d = plPhoneLast10(raw);
+  if (d.length !== 10) return String(raw || "");
+  return `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}`;
+}
+
+/**
+ * NANP area codes that are outside the US/Canada domestic rate (Caribbean etc.)
+ * and the usual toll-fraud targets, plus premium 900/976.
+ */
+const BLOCKED_NANP_AREA_CODES = new Set([
+  "900",
+  "976",
+  "242",
+  "246",
+  "264",
+  "268",
+  "284",
+  "345",
+  "441",
+  "473",
+  "649",
+  "658",
+  "664",
+  "721",
+  "758",
+  "767",
+  "784",
+  "809",
+  "829",
+  "849",
+  "868",
+  "869",
+  "876",
+]);
+
+type OutboundDestinationCheck =
+  | { ok: true; e164: string }
+  | { ok: false; reason: "invalid" | "emergency" | "premium_or_international" };
+
+/** Browser softphone guard: US/Canada domestic only, no premium/Caribbean, no 911. */
+function checkOutboundDestination(
+  raw: string | null | undefined,
+): OutboundDestinationCheck {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (digits === "911" || digits === "933")
+    return { ok: false, reason: "emergency" };
+  if (String(raw || "").trim().startsWith("+") && !digits.startsWith("1"))
+    return { ok: false, reason: "premium_or_international" };
+  if (digits.length > 11 || (digits.length === 11 && !digits.startsWith("1")))
+    return { ok: false, reason: "premium_or_international" };
+  const e164 = normalizeUsE164(digits);
+  if (!e164) return { ok: false, reason: "invalid" };
+  if (BLOCKED_NANP_AREA_CODES.has(e164.slice(2, 5)))
+    return { ok: false, reason: "premium_or_international" };
+  return { ok: true, e164 };
+}
+
+/** Sanitize a business-hours payload. Invalid windows are dropped. */
+function sanitizeBusinessHours(raw: unknown): BusinessHoursWeek {
+  let obj: any = raw;
+  if (typeof raw === "string") {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      obj = null;
+    }
+  }
+  const out = {} as BusinessHoursWeek;
+  for (const day of WEEKDAY_KEYS) {
+    const list = Array.isArray(obj?.[day]) ? obj[day] : [];
+    out[day] = list
+      .filter(
+        (w: any) =>
+          w &&
+          HHMM.test(String(w.open)) &&
+          HHMM.test(String(w.close)) &&
+          String(w.open) < String(w.close),
+      )
+      .slice(0, PHONE_LINE_LIMITS.windowsPerDayMax)
+      .map((w: any) => ({ open: String(w.open), close: String(w.close) }))
+      .sort((a: BusinessHoursWindow, b: BusinessHoursWindow) =>
+        a.open.localeCompare(b.open),
+      );
+  }
+  return out;
+}
+
+function sanitizeHolidays(raw: unknown): PhoneLineHoliday[] {
+  let list: any = raw;
+  if (typeof raw === "string") {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      list = [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const seen = new Set<string>();
+  const out: PhoneLineHoliday[] = [];
+  for (const h of list) {
+    const date = String(h?.date || "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || seen.has(date)) continue;
+    if (Number.isNaN(Date.parse(`${date}T00:00:00Z`))) continue;
+    seen.add(date);
+    const label = String(h?.label || "")
+      .trim()
+      .slice(0, 80);
+    out.push(label ? { date, label } : { date });
+  }
+  return out
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .slice(0, PHONE_LINE_LIMITS.holidaysMax);
+}
+
+function isValidTimeZone(tz: string | null | undefined): boolean {
+  if (!tz) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Wall-clock parts of `now` in `timeZone`. */
+function zonedParts(
+  now: Date,
+  timeZone: string,
+): { date: string; weekday: WeekdayKey; hhmm: string } {
+  const tz = isValidTimeZone(timeZone) ? timeZone : "America/Los_Angeles";
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || "";
+  const weekday = get("weekday").toLowerCase().slice(0, 3) as WeekdayKey;
+  return {
+    date: `${get("year")}-${get("month")}-${get("day")}`,
+    weekday,
+    hhmm: `${get("hour")}:${get("minute")}`,
+  };
+}
+
+type BusinessHoursState =
+  | { open: true }
+  | { open: false; reason: "holiday" | "closed"; holiday?: string };
+
+/** Is the line open at `now`? Disabled business hours = always open. */
+function evaluateBusinessHours(
+  cfg: {
+    enabled: boolean;
+    timezone: string;
+    hours: unknown;
+    holidays: unknown;
+  },
+  now: Date = new Date(),
+): BusinessHoursState {
+  if (!cfg.enabled) return { open: true };
+  const { date, weekday, hhmm } = zonedParts(now, cfg.timezone);
+  const holiday = sanitizeHolidays(cfg.holidays).find((h) => h.date === date);
+  if (holiday)
+    return { open: false, reason: "holiday", holiday: holiday.label };
+  const windows = sanitizeBusinessHours(cfg.hours)[weekday] || [];
+  const open = windows.some((w) => hhmm >= w.open && hhmm < w.close);
+  return open ? { open: true } : { open: false, reason: "closed" };
+}
+
+const DEFAULT_GREETING_EN =
+  "Thank you for calling. We're unable to answer right now. Please leave your name, phone number, and a brief message after the tone, and we'll call you back as soon as possible.";
+const DEFAULT_AFTER_HOURS_EN =
+  "Thank you for calling. Our office is currently closed. Please leave your name, phone number, and a brief message after the tone, and we'll return your call on the next business day.";
+
+type GreetingPlan =
+  | { kind: "play"; url: string }
+  | { kind: "say"; en: string; es: string | null };
+
+interface GreetingSource {
+  greeting_mode: "tts" | "audio";
+  greeting_text_en: string | null;
+  greeting_text_es: string | null;
+  greeting_audio_url: string | null;
+  after_hours_greeting_mode: "tts" | "audio";
+  after_hours_text_en: string | null;
+  after_hours_text_es: string | null;
+  after_hours_audio_url: string | null;
+}
+
+/** Twilio <Play> can fetch only public http(s) audio. */
+function isPlayableGreetingUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" && /\.(mp3|wav)$/i.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** Pick audio vs TTS for the in-hours or after-hours greeting, with safe fallbacks. */
+function resolveGreetingPlan(
+  line: GreetingSource,
+  afterHours: boolean,
+): GreetingPlan {
+  if (afterHours) {
+    if (
+      line.after_hours_greeting_mode === "audio" &&
+      isPlayableGreetingUrl(line.after_hours_audio_url)
+    )
+      return { kind: "play", url: line.after_hours_audio_url! };
+    const en = (line.after_hours_text_en || "").trim();
+    if (en)
+      return {
+        kind: "say",
+        en,
+        es: (line.after_hours_text_es || "").trim() || null,
+      };
+    // No after-hours text → fall through to the regular greeting's Spanish but generic English
+    return {
+      kind: "say",
+      en: DEFAULT_AFTER_HOURS_EN,
+      es: (line.after_hours_text_es || "").trim() || null,
+    };
+  }
+  if (
+    line.greeting_mode === "audio" &&
+    isPlayableGreetingUrl(line.greeting_audio_url)
+  )
+    return { kind: "play", url: line.greeting_audio_url! };
+  return {
+    kind: "say",
+    en: (line.greeting_text_en || "").trim() || DEFAULT_GREETING_EN,
+    es: (line.greeting_text_es || "").trim() || null,
+  };
+}
+
+/** Detect MP3 / WAV from magic bytes (never trust the browser mimetype). */
+function sniffGreetingAudio(
+  bytes: Uint8Array,
+): "mp3" | "wav" | null {
+  if (bytes.length < 12) return null;
+  const ascii = (start: number, len: number) =>
+    String.fromCharCode(...Array.from(bytes.slice(start, start + len)));
+  if (ascii(0, 4) === "RIFF" && ascii(8, 4) === "WAVE") return "wav";
+  if (ascii(0, 3) === "ID3") return "mp3";
+  // MPEG frame sync: 11 set bits
+  if (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0) return "mp3";
+  return null;
+}
+
+/** Voice Intelligence sentences → text + length-weighted confidence. */
+function scoreTranscriptSentences(
+  sentences: Array<{ transcript?: unknown; confidence?: unknown }>,
+): { text: string; confidence: number } {
+  let weight = 0;
+  let sum = 0;
+  const parts: string[] = [];
+  for (const s of sentences || []) {
+    const t = String(s?.transcript || "").trim();
+    if (!t) continue;
+    parts.push(t);
+    const c = Number(s?.confidence);
+    if (Number.isFinite(c)) {
+      sum += c * t.length;
+      weight += t.length;
+    }
+  }
+  return { text: parts.join(" "), confidence: weight ? sum / weight : 0 };
+}
+
+/** Choose the best language result (highest confidence with text). */
+function pickBestTranscript(
+  results: Array<{ lang: string; text: string; confidence: number }>,
+): { lang: string; text: string; confidence: number } | null {
+  return (
+    results
+      .filter((r) => r.text.trim())
+      .sort((a, b) => b.confidence - a.confidence)[0] ?? null
+  );
+}
+
+/** Twilio <Dial> outcome → call_status + whether to offer voicemail. */
+function classifyDialOutcome(dialCallStatus: string): {
+  status: "answered" | "missed" | "voicemail";
+  offerVoicemail: boolean;
+} {
+  switch (dialCallStatus) {
+    case "answered":
+    case "completed":
+      return { status: "answered", offerVoicemail: false };
+    case "canceled":
+      // Caller hung up while it was ringing — nobody to record.
+      return { status: "missed", offerVoicemail: false };
+    default:
+      // no-answer | busy | failed
+      return { status: "voicemail", offerVoicemail: true };
+  }
+}
+
+/** SMS alert body for a new voicemail (kept under 2 segments). */
+function buildVoicemailSmsAlert(params: {
+  callerDisplay: string;
+  lineName: string;
+  durationSec: number | null;
+  transcript: string | null;
+  link: string;
+}): string {
+  const dur = params.durationSec ? ` (${params.durationSec}s)` : "";
+  const head = `New voicemail on ${params.lineName} from ${params.callerDisplay}${dur}.`;
+  const tail = ` Listen: ${params.link}`;
+  const budget = 300 - head.length - tail.length - 4;
+  const t = (params.transcript || "").replace(/\s+/g, " ").trim();
+  const quote =
+    t && budget > 20
+      ? ` "${t.length > budget ? `${t.slice(0, budget - 1)}…` : t}"`
+      : "";
+  return `${head}${quote}${tail}`;
+}
+// ── end phone lines helpers ──
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PHONE LINES + VOICEMAIL PIPELINE
+//   Main/shared lines (phone_lines + phone_line_members), business hours,
+//   screened cell legs, voicemail with exactly-once alerts, Twilio Voice
+//   Intelligence transcription (EN + ES), webhook idempotency, and a
+//   reconcile sweep that recovers recordings whose webhook never arrived.
+// ─────────────────────────────────────────────────────────────────────────────
+
+type PhoneLineRow = {
+  id: number;
+  e164: string;
+  twilio_sid: string | null;
+  friendly_name: string;
+  line_mode: "shared" | "personal";
+  owner_broker_id: number | null;
+  is_primary: number;
+  is_active: number;
+  ring_timeout_sec: number;
+  screen_cell_calls: number;
+  voicemail_enabled: number;
+  voicemail_max_seconds: number;
+  greeting_mode: "tts" | "audio";
+  greeting_text_en: string | null;
+  greeting_text_es: string | null;
+  greeting_audio_url: string | null;
+  after_hours_greeting_mode: "tts" | "audio";
+  after_hours_text_en: string | null;
+  after_hours_text_es: string | null;
+  after_hours_audio_url: string | null;
+  business_hours_enabled: number;
+  timezone: string;
+  business_hours_json: unknown;
+  holidays_json: unknown;
+  webhooks_configured_at: Date | null;
+};
+
+type PhoneLineMemberRow = {
+  broker_id: number;
+  first_name: string;
+  last_name: string;
+  email: string | null;
+  role: string;
+  voice_available: number;
+  ring_browser: number;
+  ring_cell: number;
+  notify_email: number;
+  notify_sms: number;
+  sort_order: number;
+  cell_phone: string | null;
+  /** member.cell_phone → brokers.call_forwarding_phone, normalized E.164 */
+  resolved_cell: string | null;
+};
+
+const PHONE_LINE_COLUMNS = `id, e164, twilio_sid, friendly_name, line_mode, owner_broker_id, is_primary,
+  is_active, ring_timeout_sec, screen_cell_calls, voicemail_enabled, voicemail_max_seconds,
+  greeting_mode, greeting_text_en, greeting_text_es, greeting_audio_url,
+  after_hours_greeting_mode, after_hours_text_en, after_hours_text_es, after_hours_audio_url,
+  business_hours_enabled, timezone, business_hours_json, holidays_json, webhooks_configured_at`;
+
+/** Active line whose number matches (any formatting). */
+async function getPhoneLineByNumber(
+  num: string | null | undefined,
+): Promise<PhoneLineRow | null> {
+  const d = plPhoneLast10(num);
+  if (d.length !== 10) return null;
+  const [rows] = await pool.query<RowDataPacket[]>(
+    `SELECT ${PHONE_LINE_COLUMNS} FROM phone_lines
+     WHERE tenant_id = ? AND is_active = 1 AND removed_at IS NULL
+       AND RIGHT(REGEXP_REPLACE(e164, '[^0-9]', ''), 10) = ?
+     LIMIT 1`,
+    [MORTGAGE_TENANT_ID, d],
+  );
+  return (rows[0] as PhoneLineRow | undefined) ?? null;
+}
+
+async function getPhoneLineById(id: number): Promise<PhoneLineRow | null> {
+  if (!Number.isFinite(id) || id <= 0) return null;
+  const [rows] = await pool.query<RowDataPacket[]>(
+    `SELECT ${PHONE_LINE_COLUMNS} FROM phone_lines
+     WHERE tenant_id = ? AND id = ? AND removed_at IS NULL LIMIT 1`,
+    [MORTGAGE_TENANT_ID, id],
+  );
+  return (rows[0] as PhoneLineRow | undefined) ?? null;
+}
+
+async function getPrimaryPhoneLine(): Promise<PhoneLineRow | null> {
+  const [rows] = await pool.query<RowDataPacket[]>(
+    `SELECT ${PHONE_LINE_COLUMNS} FROM phone_lines
+     WHERE tenant_id = ? AND is_active = 1 AND removed_at IS NULL
+     ORDER BY is_primary DESC, id ASC LIMIT 1`,
+    [MORTGAGE_TENANT_ID],
+  );
+  const row = rows[0] as PhoneLineRow | undefined;
+  return row && row.is_primary ? row : null;
+}
+
+/** Members of a line whose broker account is active. */
+async function getPhoneLineMembers(
+  lineId: number,
+): Promise<PhoneLineMemberRow[]> {
+  const [rows] = await pool.query<RowDataPacket[]>(
+    `SELECT m.broker_id, m.ring_browser, m.ring_cell, m.notify_email, m.notify_sms,
+            m.sort_order, m.cell_phone,
+            b.first_name, b.last_name, b.email, b.role, b.voice_available,
+            b.call_forwarding_phone
+     FROM phone_line_members m
+     JOIN brokers b ON b.id = m.broker_id AND b.tenant_id = m.tenant_id
+     WHERE m.tenant_id = ? AND m.line_id = ? AND b.status = 'active'
+     ORDER BY m.sort_order ASC, b.first_name ASC`,
+    [MORTGAGE_TENANT_ID, lineId],
+  );
+  return rows.map((r) => ({
+    broker_id: Number(r.broker_id),
+    first_name: String(r.first_name || ""),
+    last_name: String(r.last_name || ""),
+    email: (r.email as string | null) ?? null,
+    role: String(r.role || ""),
+    voice_available: Number(r.voice_available || 0),
+    ring_browser: Number(r.ring_browser || 0),
+    ring_cell: Number(r.ring_cell || 0),
+    notify_email: Number(r.notify_email || 0),
+    notify_sms: Number(r.notify_sms || 0),
+    sort_order: Number(r.sort_order || 0),
+    cell_phone: (r.cell_phone as string | null) ?? null,
+    resolved_cell:
+      normalizeUsE164(r.cell_phone as string | null) ??
+      normalizeUsE164(r.call_forwarding_phone as string | null),
+  }));
+}
+
+/** Last-10 digits of every number the CRM answers (loop prevention). */
+async function getOwnLineDigits(): Promise<Set<string>> {
+  const out = new Set<string>();
+  try {
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT e164 AS n FROM phone_lines WHERE tenant_id = ? AND removed_at IS NULL
+       UNION SELECT twilio_caller_id AS n FROM brokers
+       WHERE tenant_id = ? AND twilio_caller_id IS NOT NULL AND twilio_caller_id <> ''`,
+      [MORTGAGE_TENANT_ID, MORTGAGE_TENANT_ID],
+    );
+    for (const r of rows) {
+      const d = plPhoneLast10(r.n as string);
+      if (d.length === 10) out.add(d);
+    }
+  } catch (e) {
+    console.warn("[voice] getOwnLineDigits failed:", (e as any)?.message);
+  }
+  return out;
+}
+
+/** Exactly-once guard for Twilio webhook retries. DB failure → process (never drop). */
+async function claimVoiceReceipt(key: string): Promise<boolean> {
+  try {
+    const [r] = await pool.query<any>(
+      `INSERT IGNORE INTO voice_webhook_receipts (event_key) VALUES (?)`,
+      [key.slice(0, 160)],
+    );
+    return Number(r?.affectedRows || 0) === 1;
+  } catch (e) {
+    console.warn("[voice] claimVoiceReceipt failed:", (e as any)?.message);
+    return true;
+  }
+}
+
+/** Only ever send Twilio credentials to Twilio. */
+function isTwilioApiUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" && u.hostname === "api.twilio.com";
+  } catch {
+    return false;
+  }
+}
+
+function lineHoursState(line: PhoneLineRow, now = new Date()) {
+  return evaluateBusinessHours(
+    {
+      enabled: !!line.business_hours_enabled,
+      timezone: line.timezone || "America/Los_Angeles",
+      hours: line.business_hours_json,
+      holidays: line.holidays_json,
+    },
+    now,
+  );
+}
+
+const VOICE_TTS_EN = "Polly.Joanna-Neural";
+const VOICE_TTS_ES = "Polly.Lupe-Neural";
+
+type VoicemailTranscribeMode = "intelligence" | "legacy" | "off";
+function voicemailTranscribeMode(): VoicemailTranscribeMode {
+  const v = String(process.env.TWILIO_VOICEMAIL_TRANSCRIBE || "intelligence")
+    .trim()
+    .toLowerCase();
+  return v === "legacy" || v === "off" ? v : "intelligence";
+}
+
+/**
+ * Greeting + <Record> for a line. `action` is always set so a finished
+ * recording never re-enters the incoming URL (the loop seen in groundwork),
+ * and the verbs after <Record> only run when the caller left no audio.
+ */
+function appendLineVoicemail(
+  twiml: any,
+  line: PhoneLineRow,
+  ctx: { afterHours: boolean; callSid: string; from: string; to: string },
+): void {
+  const base = getVoiceBaseUrl();
+  if (!line.voicemail_enabled) {
+    twiml.say(
+      { voice: VOICE_TTS_EN },
+      ctx.afterHours
+        ? "Thank you for calling. Our office is currently closed. Please call back during business hours. Goodbye."
+        : "Sorry, no one is available to take your call right now. Please try again later. Goodbye.",
+    );
+    twiml.hangup();
+    return;
+  }
+  const plan = resolveGreetingPlan(line, ctx.afterHours);
+  if (plan.kind === "play") {
+    twiml.play({}, plan.url);
+  } else {
+    twiml.say({ voice: VOICE_TTS_EN }, plan.en.slice(0, 1000));
+    if (plan.es)
+      twiml.say(
+        { voice: VOICE_TTS_ES, language: "es-US" } as any,
+        plan.es.slice(0, 1000),
+      );
+  }
+  const maxSeconds = clampInt(
+    line.voicemail_max_seconds,
+    PHONE_LINE_LIMITS.voicemailMaxSecondsMin,
+    PHONE_LINE_LIMITS.voicemailMaxSecondsMax,
+    180,
+  );
+  const mode = voicemailTranscribeMode();
+  // Legacy <Record transcribe> silently fails past 120s — cap it when used.
+  const legacy = mode === "legacy";
+  const qs = new URLSearchParams({
+    line: String(line.id),
+    from: ctx.from,
+    to: ctx.to,
+    call: ctx.callSid,
+    ah: ctx.afterHours ? "1" : "0",
+    ...(legacy ? { lt: "1" } : {}),
+  }).toString();
+  twiml.record({
+    action: `${base}/api/voice/voicemail-complete`,
+    method: "POST",
+    maxLength: legacy ? Math.min(maxSeconds, 120) : maxSeconds,
+    finishOnKey: "#",
+    playBeep: true,
+    timeout: 6,
+    trim: "trim-silence",
+    recordingStatusCallback: `${base}/api/voice/voicemail-recording?${qs}`,
+    recordingStatusCallbackMethod: "POST",
+    recordingStatusCallbackEvent: ["completed"],
+    ...(legacy
+      ? {
+          transcribe: true,
+          transcribeCallback: `${base}/api/voice/voicemail-transcription?${qs}`,
+        }
+      : {}),
+  } as any);
+  // Reached only when nothing was recorded (silence / immediate hang-up).
+  twiml.say(
+    { voice: VOICE_TTS_EN },
+    "We didn't receive a message. Please call again. Goodbye.",
+  );
+  twiml.hangup();
+}
+
+/** Insert the inbound call row + thread before answering Twilio (no fire-and-forget on Vercel). */
+async function logInboundLineCall(params: {
+  callSid: string;
+  from: string;
+  to: string;
+  line: PhoneLineRow;
+  callStatus: "ringing" | "after_hours";
+}): Promise<void> {
+  const digits = params.from.replace(/\D/g, "");
+  const conversationId = digits
+    ? `conv_phone_${digits}`
+    : `conv_phone_unknown_${params.callSid || Date.now()}`;
+  const body =
+    params.callStatus === "after_hours"
+      ? `🌙 After-hours call from ${params.from || "Unknown"}`
+      : `📞 Incoming call from ${params.from || "Unknown"}`;
+  const work = (async () => {
+    if (params.callSid) {
+      const [existing] = await pool.query<RowDataPacket[]>(
+        `SELECT id FROM communications
+         WHERE tenant_id = ? AND external_id = ? AND communication_type = 'call' LIMIT 1`,
+        [MORTGAGE_TENANT_ID, params.callSid],
+      );
+      if (existing.length) return; // Twilio retry of the same call
+    }
+    const [r] = await pool.query<any>(
+      `INSERT INTO communications
+         (tenant_id, from_broker_id, to_user_id, to_broker_id, communication_type, direction,
+          body, status, external_id, conversation_id, delivery_status, phone_line_id,
+          call_status, sent_at, created_at)
+       VALUES (?, NULL, NULL, ?, 'call', 'inbound', ?, 'sent', ?, ?, 'sent', ?, ?, NOW(), NOW())`,
+      [
+        MORTGAGE_TENANT_ID,
+        params.line.line_mode === "personal"
+          ? params.line.owner_broker_id
+          : null,
+        body,
+        params.callSid || null,
+        conversationId,
+        params.line.id,
+        params.callStatus,
+      ],
+    );
+    await upsertConversationThread({
+      tenantId: MORTGAGE_TENANT_ID,
+      commId: r.insertId,
+      conversationId,
+      applicationId: null,
+      leadId: null,
+      fromUserId: null,
+      fromBrokerId: null,
+      toUserId: null,
+      toBrokerId:
+        params.line.line_mode === "personal"
+          ? params.line.owner_broker_id
+          : null,
+      communicationType: "call",
+      direction: "inbound",
+      body,
+      inboxNumber: params.line.e164,
+      recipientPhone: params.from,
+    });
+    await publishThreadUpdated(conversationId, {
+      communicationType: "call",
+    }).catch(() => undefined);
+  })();
+  // Never hold the caller in silence for long: cap the wait, keep the work going.
+  await Promise.race([
+    work.catch((e) =>
+      console.error("[voice] logInboundLineCall failed:", (e as any)?.message),
+    ),
+    new Promise((r) => setTimeout(r, 3000)),
+  ]);
+}
+
+/** POST /api/voice/incoming — line-aware routing (null = no line; caller uses legacy routing). */
+async function buildLineIncomingTwiml(
+  req: express.Request,
+): Promise<string | null> {
+  const to = String(req.body?.To || req.body?.Called || "");
+  const from = String(req.body?.From || req.body?.Caller || "");
+  const callSid = String(req.body?.CallSid || "");
+
+  let line = await getPhoneLineByNumber(to);
+  if (!line) {
+    // A number assigned to a banker personally keeps the legacy personal-line path.
+    const [personal] = await pool.query<RowDataPacket[]>(
+      `SELECT id FROM brokers WHERE tenant_id = ? AND status = 'active'
+         AND twilio_caller_id IS NOT NULL
+         AND RIGHT(REGEXP_REPLACE(twilio_caller_id, '[^0-9]', ''), 10) = ? LIMIT 1`,
+      [MORTGAGE_TENANT_ID, plPhoneLast10(to)],
+    );
+    if (personal.length) return null;
+    // Unknown number on the account → treat as the main line (never drop a caller).
+    line = await getPrimaryPhoneLine();
+    if (!line) return null;
+  }
+
+  const VoiceResponse = twilio.twiml.VoiceResponse;
+  const twiml = new VoiceResponse();
+  const hours = lineHoursState(line);
+
+  if (!hours.open) {
+    await logInboundLineCall({
+      callSid,
+      from,
+      to: line.e164,
+      line,
+      callStatus: "after_hours",
+    });
+    appendLineVoicemail(twiml, line, {
+      afterHours: true,
+      callSid,
+      from,
+      to: line.e164,
+    });
+    return twiml.toString();
+  }
+
+  const [members, ownDigits] = await Promise.all([
+    getPhoneLineMembers(line.id),
+    getOwnLineDigits(),
+  ]);
+  const callerDigits = plPhoneLast10(from);
+  const browserIds: number[] = [];
+  const cells: string[] = [];
+  for (const m of members) {
+    if (m.ring_browser && m.voice_available) browserIds.push(m.broker_id);
+    if (m.ring_cell && m.resolved_cell) {
+      const d = plPhoneLast10(m.resolved_cell);
+      // Never ring the caller back on their own phone, and never dial one of
+      // our own Twilio lines (forwarding loop).
+      if (d !== callerDigits && !ownDigits.has(d) && !cells.includes(m.resolved_cell))
+        cells.push(m.resolved_cell);
+    }
+  }
+  // Personal line: the owner's browser always rings, even if not marked Available.
+  if (
+    line.line_mode === "personal" &&
+    line.owner_broker_id &&
+    !browserIds.includes(line.owner_broker_id)
+  )
+    browserIds.push(line.owner_broker_id);
+
+  await logInboundLineCall({ callSid, from, to: line.e164, line, callStatus: "ringing" });
+
+  if (browserIds.length === 0 && cells.length === 0) {
+    appendLineVoicemail(twiml, line, {
+      afterHours: false,
+      callSid,
+      from,
+      to: line.e164,
+    });
+    return twiml.toString();
+  }
+
+  const base = getVoiceBaseUrl();
+  const dial = twiml.dial({
+    timeout: clampInt(
+      line.ring_timeout_sec,
+      PHONE_LINE_LIMITS.ringTimeoutMin,
+      PHONE_LINE_LIMITS.ringTimeoutMax,
+      25,
+    ),
+    answerOnBridge: true,
+    action: `${base}/api/voice/dial-status?line=${line.id}`,
+    method: "POST",
+  } as any);
+  for (const id of browserIds.slice(0, 10)) dial.client(`broker_${id}`);
+  const screenQs = new URLSearchParams({
+    line: String(line.id),
+    from,
+  }).toString();
+  for (const cell of cells.slice(0, 5)) {
+    dial.number(
+      line.screen_cell_calls
+        ? ({ url: `${base}/api/voice/call-screen?${screenQs}`, method: "POST" } as any)
+        : {},
+      cell,
+    );
+  }
+  return twiml.toString();
+}
+
+/** Spell digits so TTS reads "five six two…" instead of "five billion". */
+function spokenDigits(raw: string): string {
+  const d = plPhoneLast10(raw);
+  return d.length === 10 ? d.split("").join(" ") : "an unknown number";
+}
+
+/** Recipients for a line's voicemail alerts; personal lines fall back to the owner. */
+async function getVoicemailAlertRecipients(
+  lineId: number | null,
+  toBrokerId: number | null,
+): Promise<PhoneLineMemberRow[]> {
+  if (lineId) {
+    const members = await getPhoneLineMembers(lineId);
+    if (members.length) return members;
+  }
+  const brokerId = toBrokerId;
+  if (!brokerId) return [];
+  const [rows] = await pool.query<RowDataPacket[]>(
+    `SELECT id, first_name, last_name, email, role, voice_available, call_forwarding_phone
+     FROM brokers WHERE id = ? AND tenant_id = ? AND status = 'active' LIMIT 1`,
+    [brokerId, MORTGAGE_TENANT_ID],
+  );
+  return rows.map((r) => ({
+    broker_id: Number(r.id),
+    first_name: String(r.first_name || ""),
+    last_name: String(r.last_name || ""),
+    email: (r.email as string | null) ?? null,
+    role: String(r.role || ""),
+    voice_available: Number(r.voice_available || 0),
+    ring_browser: 1,
+    ring_cell: 0,
+    notify_email: 1,
+    notify_sms: 0,
+    sort_order: 0,
+    cell_phone: null,
+    resolved_cell: normalizeUsE164(r.call_forwarding_phone as string | null),
+  }));
+}
+
+/**
+ * Email + SMS alerts for one voicemail — exactly once (atomic claim on
+ * voicemail_notified_at), with the transcript when it's ready. Links point to
+ * the CRM, never to the raw Twilio recording.
+ */
+async function sendVoicemailAlerts(commId: number): Promise<void> {
+  try {
+    const [claim] = await pool.query<any>(
+      `UPDATE communications SET voicemail_notified_at = NOW()
+       WHERE id = ? AND tenant_id = ? AND is_voicemail = 1 AND voicemail_notified_at IS NULL`,
+      [commId, MORTGAGE_TENANT_ID],
+    );
+    if (Number(claim?.affectedRows || 0) !== 1) return;
+
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT c.id, c.conversation_id, c.recording_duration, c.voicemail_transcription,
+              c.phone_line_id, c.to_broker_id, c.created_at, ct.client_phone, ct.client_name,
+              pl.friendly_name AS line_name, pl.e164 AS line_e164
+       FROM communications c
+       LEFT JOIN conversation_threads ct
+         ON ct.conversation_id = c.conversation_id AND ct.tenant_id = c.tenant_id
+       LEFT JOIN phone_lines pl ON pl.id = c.phone_line_id
+       WHERE c.id = ? AND c.tenant_id = ? LIMIT 1`,
+      [commId, MORTGAGE_TENANT_ID],
+    );
+    const vm = rows[0];
+    if (!vm) return;
+    const recipients = await getVoicemailAlertRecipients(
+      vm.phone_line_id ? Number(vm.phone_line_id) : null,
+      vm.to_broker_id ? Number(vm.to_broker_id) : null,
+    );
+    if (!recipients.length) {
+      console.warn(`[voicemail] #${commId} has no alert recipients`);
+      return;
+    }
+    const callerPhone = String(vm.client_phone || "");
+    const callerDisplay = vm.client_name
+      ? `${vm.client_name} (${formatUsPhone(callerPhone)})`
+      : formatUsPhone(callerPhone) || "Unknown caller";
+    const lineName = String(vm.line_name || "your line");
+    const link = `${getBaseUrl()}/admin/conversations?conversation=${encodeURIComponent(String(vm.conversation_id || ""))}`;
+    const [settingRows] = await pool.query<RowDataPacket[]>(
+      `SELECT value FROM settings WHERE tenant_id = ? AND key_name = 'company_name' LIMIT 1`,
+      [MORTGAGE_TENANT_ID],
+    );
+    const companyName =
+      (settingRows[0]?.value as string | undefined) ||
+      "The Mortgage Professionals";
+    const durationSec =
+      vm.recording_duration != null ? Number(vm.recording_duration) : null;
+    const transcript = (vm.voicemail_transcription as string | null) || "";
+    const subject = `🎙️ New voicemail from ${callerDisplay}${durationSec ? ` — ${durationSec}s` : ""}`;
+
+    for (const r of recipients) {
+      if (r.notify_email) {
+        await deliverBrokerEmailAlert({
+          brokerId: r.broker_id,
+          event: "voicemail",
+          subject,
+          html: buildVoicemailEmailHtml({
+            bankerName: r.first_name || "there",
+            callerNumber: callerDisplay,
+            durationSec,
+            transcriptionText: transcript,
+            recordingUrl: link,
+            receivedAt:
+              vm.created_at instanceof Date
+                ? vm.created_at
+                : new Date(vm.created_at),
+            companyName,
+            lineName,
+          }),
+        });
+      }
+      if (r.notify_sms && r.resolved_cell) {
+        const sms = await sendSMSMessage(
+          r.resolved_cell,
+          buildVoicemailSmsAlert({
+            callerDisplay,
+            lineName,
+            durationSec,
+            transcript,
+            link,
+          }),
+          { purpose: "voicemail_alert", communication_id: commId },
+          (vm.line_e164 as string | null) || undefined,
+        ).catch((e) => ({ success: false, error: String(e?.message || e) }));
+        if (!sms.success)
+          console.warn(
+            `[voicemail] SMS alert failed broker=#${r.broker_id}: ${sms.error}`,
+          );
+      }
+    }
+  } catch (err) {
+    console.error("[voicemail] sendVoicemailAlerts error:", err);
+  }
+}
+
+// ── Twilio Voice Intelligence (voicemail transcripts, EN + ES) ──────────────
+
+const VOICEMAIL_INTEL_SERVICES: Record<
+  "en" | "es",
+  { unique: string; language: string; friendly: string }
+> = {
+  en: {
+    unique: "tmp_voicemail_en",
+    language: "en-US",
+    friendly: "TMP voicemail transcripts (EN)",
+  },
+  es: {
+    unique: "tmp_voicemail_es",
+    language: "es-US",
+    friendly: "TMP voicemail transcripts (ES)",
+  },
+};
+let cachedVoicemailIntelSids: Record<"en" | "es", string> | null = null;
+/** When the account can't use Voice Intelligence (addendum not accepted…), back off. */
+let voicemailIntelBlockedUntil = 0;
+
+function twilioBasicAuthHeader(): string | null {
+  const sid = process.env.TWILIO_ACCOUNT_SID;
+  const token = process.env.TWILIO_AUTH_TOKEN;
+  if (!sid || !token) return null;
+  return `Basic ${Buffer.from(`${sid}:${token}`).toString("base64")}`;
+}
+
+async function twilioIntelRequest<T>(
+  method: "GET" | "POST",
+  url: string,
+  form?: Record<string, string>,
+): Promise<{ status: number; data: T }> {
+  const auth = twilioBasicAuthHeader();
+  if (!auth)
+    throw Object.assign(new Error("twilio_auth_missing"), {
+      code: "twilio_auth_missing",
+    });
+  const res = await fetch(url, {
+    method,
+    headers: {
+      Authorization: auth,
+      ...(form ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
+    },
+    body: form ? new URLSearchParams(form).toString() : undefined,
+    signal: AbortSignal.timeout(20_000),
+  });
+  const text = await res.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { message: text.slice(0, 200) };
+  }
+  return { status: res.status, data: data as T };
+}
+
+async function ensureVoicemailIntelServices(): Promise<
+  Record<"en" | "es", string>
+> {
+  if (cachedVoicemailIntelSids) return cachedVoicemailIntelSids;
+  const webhook = `${getVoiceBaseUrl()}/api/voice/voicemail-intel`;
+  const list = await twilioIntelRequest<{
+    services?: Array<{ sid?: string; unique_name?: string; webhook_url?: string }>;
+  }>("GET", "https://intelligence.twilio.com/v2/Services?PageSize=50");
+  if (list.status >= 400)
+    throw Object.assign(new Error(`twilio_intel_${list.status}`), {
+      code: "twilio_intel_failed",
+      detail: (list.data as any)?.message,
+    });
+  const out = {} as Record<"en" | "es", string>;
+  for (const lang of ["en", "es"] as const) {
+    const def = VOICEMAIL_INTEL_SERVICES[lang];
+    const found = (list.data?.services || []).find(
+      (s) => s.unique_name === def.unique && s.sid,
+    );
+    if (found?.sid) {
+      if (found.webhook_url !== webhook)
+        await twilioIntelRequest(
+          "POST",
+          `https://intelligence.twilio.com/v2/Services/${found.sid}`,
+          { WebhookUrl: webhook, WebhookHttpMethod: "POST" },
+        );
+      out[lang] = found.sid;
+      continue;
+    }
+    const created = await twilioIntelRequest<{ sid?: string; message?: string }>(
+      "POST",
+      "https://intelligence.twilio.com/v2/Services",
+      {
+        UniqueName: def.unique,
+        FriendlyName: def.friendly,
+        LanguageCode: def.language,
+        AutoTranscribe: "false",
+        DataLogging: "false",
+        WebhookUrl: webhook,
+        WebhookHttpMethod: "POST",
+      },
+    );
+    if (created.status >= 400 || !created.data?.sid)
+      throw Object.assign(new Error(`twilio_intel_${created.status}`), {
+        code: "twilio_intel_failed",
+        detail: created.data?.message,
+      });
+    out[lang] = created.data.sid;
+  }
+  return (cachedVoicemailIntelSids = out);
+}
+
+/** Start EN + ES transcripts. Returns the stored transcript_status. Never throws. */
+async function requestVoicemailIntelTranscripts(
+  recordingSid: string,
+  commId: number,
+): Promise<"pending" | "unavailable" | "failed"> {
+  if (Date.now() < voicemailIntelBlockedUntil) {
+    await pool.query(
+      `UPDATE communications SET transcript_status = 'unavailable' WHERE id = ? AND tenant_id = ?`,
+      [commId, MORTGAGE_TENANT_ID],
+    );
+    return "unavailable";
+  }
+  try {
+    const services = await ensureVoicemailIntelServices();
+    const sids: Record<string, string> = {};
+    for (const lang of ["en", "es"] as const) {
+      const r = await twilioIntelRequest<{ sid?: string }>(
+        "POST",
+        "https://intelligence.twilio.com/v2/Transcripts",
+        {
+          ServiceSid: services[lang],
+          CustomerKey: `comm-${commId}`,
+          Channel: JSON.stringify({
+            media_properties: { source_sid: recordingSid },
+            participants: [{ channel_participant: 1, role: "Customer" }],
+          }),
+        },
+      );
+      if (r.status < 400 && r.data?.sid) sids[lang] = String(r.data.sid);
+    }
+    if (!Object.keys(sids).length)
+      throw Object.assign(new Error("twilio_intel_failed"), {
+        code: "twilio_intel_failed",
+      });
+    await pool.query(
+      `UPDATE communications SET transcript_status = 'pending', transcript_meta = ?
+       WHERE id = ? AND tenant_id = ?`,
+      [JSON.stringify({ provider: "twilio_intel", sids }), commId, MORTGAGE_TENANT_ID],
+    );
+    return "pending";
+  } catch (err: any) {
+    const code = String(err?.code || "twilio_intel_failed");
+    console.warn(
+      `[voicemail] transcript request failed #${commId}: ${code} ${err?.detail || err?.message || ""}`,
+    );
+    if (code === "twilio_intel_failed") voicemailIntelBlockedUntil = Date.now() + 10 * 60_000;
+    const status = code === "twilio_auth_missing" ? "unavailable" : "failed";
+    await pool
+      .query(
+        `UPDATE communications SET transcript_status = ? WHERE id = ? AND tenant_id = ?`,
+        [status, commId, MORTGAGE_TENANT_ID],
+      )
+      .catch(() => undefined);
+    return status;
+  }
+}
+
+/**
+ * Finish a voicemail transcript once Twilio is done with both languages
+ * (webhook, sweep, or manual retry — all safe to repeat).
+ */
+async function finishVoicemailIntelTranscript(
+  commId: number,
+  opts: { giveUp?: boolean } = {},
+): Promise<"pending" | "completed" | "failed"> {
+  const [rows] = await pool.query<RowDataPacket[]>(
+    `SELECT id, conversation_id, transcript_status, transcript_meta
+     FROM communications WHERE id = ? AND tenant_id = ? AND is_voicemail = 1 LIMIT 1`,
+    [commId, MORTGAGE_TENANT_ID],
+  );
+  const row = rows[0];
+  if (!row) return "failed";
+  if (row.transcript_status === "completed") return "completed";
+  let meta: any = row.transcript_meta;
+  if (typeof meta === "string") {
+    try {
+      meta = JSON.parse(meta);
+    } catch {
+      meta = null;
+    }
+  }
+  const sids = (meta?.sids || {}) as Record<string, string>;
+  const results: Array<{ lang: string; text: string; confidence: number }> = [];
+  for (const [lang, sid] of Object.entries(sids)) {
+    if (!/^GT[0-9a-f]{32}$/i.test(String(sid))) continue;
+    const got = await twilioIntelRequest<{ status?: string }>(
+      "GET",
+      `https://intelligence.twilio.com/v2/Transcripts/${sid}`,
+    );
+    const st = String(got.data?.status || "");
+    if (got.status >= 400 || st === "failed" || st === "canceled") continue;
+    if (st !== "completed") {
+      if (!opts.giveUp) return "pending";
+      continue;
+    }
+    const sen = await twilioIntelRequest<{
+      sentences?: Array<{ transcript?: string; confidence?: string }>;
+    }>(
+      "GET",
+      `https://intelligence.twilio.com/v2/Transcripts/${sid}/Sentences?PageSize=500`,
+    );
+    results.push({ lang, ...scoreTranscriptSentences(sen.data?.sentences || []) });
+  }
+  const best = pickBestTranscript(results);
+  await pool.query(
+    `UPDATE communications
+     SET transcript_status = ?, voicemail_transcription = COALESCE(?, voicemail_transcription),
+         transcript_language = ?
+     WHERE id = ? AND tenant_id = ?`,
+    [
+      best ? "completed" : "failed",
+      best ? best.text.slice(0, 20000) : null,
+      best?.lang ?? null,
+      commId,
+      MORTGAGE_TENANT_ID,
+    ],
+  );
+  if (best) {
+    await publishToAbly("voice:voicemail", "transcribed", {
+      commId,
+      conversationId: row.conversation_id,
+      transcription: best.text,
+    }).catch(() => undefined);
+    await publishThreadUpdated(String(row.conversation_id)).catch(() => undefined);
+  }
+  await sendVoicemailAlerts(commId);
+  return best ? "completed" : "failed";
+}
+
+/**
+ * Store one voicemail recording (webhook or reconcile sweep). Idempotent per
+ * RecordingSid. Returns the communications id, or null when skipped.
+ */
+async function ingestVoicemailRecording(params: {
+  recordingSid: string;
+  recordingUrl: string;
+  durationSec: number | null;
+  callSid: string;
+  from: string;
+  to: string;
+  lineId: number | null;
+  afterHours: boolean;
+  legacyTranscribe: boolean;
+}): Promise<number | null> {
+  if (!/^RE[0-9a-f]{32}$/i.test(params.recordingSid)) return null;
+  if (!isTwilioApiUrl(params.recordingUrl)) {
+    console.warn("[voicemail] rejected non-Twilio recording URL");
+    return null;
+  }
+  const [dupe] = await pool.query<RowDataPacket[]>(
+    `SELECT id FROM communications WHERE tenant_id = ? AND recording_sid = ? LIMIT 1`,
+    [MORTGAGE_TENANT_ID, params.recordingSid],
+  );
+  if (dupe.length) return null;
+  if (!(await claimVoiceReceipt(`vm_rec:${params.recordingSid}`))) return null;
+
+  // Hung up at the beep (<2s) — mark the call missed, keep no recording.
+  if (params.durationSec !== null && params.durationSec < 2) {
+    if (params.callSid)
+      await pool.query(
+        `UPDATE communications SET call_status = 'missed'
+         WHERE tenant_id = ? AND external_id = ? AND communication_type = 'call'`,
+        [MORTGAGE_TENANT_ID, params.callSid],
+      );
+    return null;
+  }
+
+  const line =
+    (params.lineId ? await getPhoneLineById(params.lineId) : null) ??
+    (await getPhoneLineByNumber(params.to));
+  let toBrokerId: number | null =
+    line?.line_mode === "personal" ? line.owner_broker_id : null;
+  if (!line && params.to) {
+    const [bk] = await pool.query<RowDataPacket[]>(
+      `SELECT id FROM brokers WHERE tenant_id = ? AND status = 'active'
+         AND twilio_caller_id IS NOT NULL
+         AND RIGHT(REGEXP_REPLACE(twilio_caller_id, '[^0-9]', ''), 10) = ? LIMIT 1`,
+      [MORTGAGE_TENANT_ID, plPhoneLast10(params.to)],
+    );
+    toBrokerId = bk[0]?.id ? Number(bk[0].id) : null;
+  }
+
+  const caller = params.from || "Unknown";
+  const digits = caller.replace(/\D/g, "");
+  const conversationId = digits
+    ? `conv_phone_${digits}`
+    : `conv_phone_unknown_${params.callSid || params.recordingSid}`;
+  const body = `🎙️ ${params.afterHours ? "After-hours voicemail" : "Voicemail"} from ${caller}${
+    params.durationSec ? ` (${params.durationSec}s)` : ""
+  }`;
+  const mp3Url = params.recordingUrl.endsWith(".mp3")
+    ? params.recordingUrl
+    : `${params.recordingUrl}.mp3`;
+  const mode = voicemailTranscribeMode();
+  const initialTranscript =
+    mode === "intelligence"
+      ? "pending"
+      : params.legacyTranscribe
+        ? "pending"
+        : "unavailable";
+
+  const [ins] = await pool.query<any>(
+    `INSERT INTO communications
+       (tenant_id, from_broker_id, to_user_id, to_broker_id, communication_type, direction,
+        body, status, external_id, conversation_id, recording_url, recording_duration,
+        recording_sid, is_voicemail, delivery_status, phone_line_id, call_status,
+        transcript_status, sent_at, created_at)
+     VALUES (?, NULL, NULL, ?, 'call', 'inbound', ?, 'sent', ?, ?, ?, ?, ?, 1, 'sent', ?, 'voicemail', ?, NOW(), NOW())`,
+    [
+      MORTGAGE_TENANT_ID,
+      toBrokerId,
+      body,
+      `vm_${params.recordingSid}`,
+      conversationId,
+      mp3Url,
+      params.durationSec,
+      params.recordingSid,
+      line?.id ?? null,
+      initialTranscript,
+    ],
+  );
+  const commId = Number(ins.insertId);
+
+  if (params.callSid)
+    await pool
+      .query(
+        `UPDATE communications SET call_status = 'voicemail', delivery_status = 'failed'
+         WHERE tenant_id = ? AND external_id = ? AND communication_type = 'call'`,
+        [MORTGAGE_TENANT_ID, params.callSid],
+      )
+      .catch(() => undefined);
+
+  await upsertConversationThread({
+    tenantId: MORTGAGE_TENANT_ID,
+    commId,
+    conversationId,
+    applicationId: null,
+    leadId: null,
+    fromUserId: null,
+    fromBrokerId: null,
+    toUserId: null,
+    toBrokerId,
+    communicationType: "call",
+    direction: "inbound",
+    body,
+    inboxNumber: line?.e164 ?? (params.to || null),
+    recipientPhone: caller,
+  }).catch((e) => console.error("[voicemail] thread upsert error:", e));
+
+  await publishToAbly("voice:voicemail", "new", {
+    commId,
+    conversationId,
+    from: caller,
+    to: line?.e164 ?? params.to,
+    durationSec: params.durationSec,
+    callSid: params.callSid,
+    lineId: line?.id ?? null,
+  }).catch(() => undefined);
+  await publishThreadUpdated(conversationId).catch(() => undefined);
+
+  // In-app bell for everyone who'd get the alert.
+  const recipients = await getVoicemailAlertRecipients(line?.id ?? null, toBrokerId);
+  await createBrokerNotification({
+    brokerIds: recipients.map((r) => r.broker_id),
+    notifyAllAdminsOnEmpty: true,
+    title: `New voicemail from ${formatUsPhone(caller) || caller}`,
+    message: `${line?.friendly_name ?? "Phone line"}${params.durationSec ? ` · ${params.durationSec}s` : ""}${params.afterHours ? " · after hours" : ""}`,
+    category: "call",
+    type: "info",
+    actionUrl: `/admin/conversations?conversation=${encodeURIComponent(conversationId)}`,
+  });
+
+  if (mode === "intelligence") {
+    const st = await requestVoicemailIntelTranscripts(params.recordingSid, commId);
+    if (st !== "pending") await sendVoicemailAlerts(commId);
+  } else if (!params.legacyTranscribe) {
+    await sendVoicemailAlerts(commId);
+  }
+  // legacy → alerts go out from the transcription callback (or the sweep).
+  return commId;
+}
+
+/**
+ * Sweep (cron + manual): finish stuck transcripts, send alerts that never went
+ * out, import voicemail recordings whose webhook was lost, prune receipts.
+ */
+async function runVoiceSweep(): Promise<Record<string, number>> {
+  const stats = { finished: 0, gaveUp: 0, alerted: 0, recovered: 0, pruned: 0 };
+  // 1) transcripts pending > 90s
+  const [pending] = await pool.query<RowDataPacket[]>(
+    `SELECT id, created_at FROM communications
+     WHERE tenant_id = ? AND is_voicemail = 1 AND transcript_status = 'pending'
+       AND created_at < (NOW() - INTERVAL 90 SECOND)
+       AND created_at > (NOW() - INTERVAL 3 DAY)
+     ORDER BY id ASC LIMIT 25`,
+    [MORTGAGE_TENANT_ID],
+  );
+  for (const p of pending) {
+    const ageMs = Date.now() - new Date(p.created_at).getTime();
+    const giveUp = ageMs > 20 * 60_000;
+    try {
+      const st = await finishVoicemailIntelTranscript(Number(p.id), { giveUp });
+      if (st !== "pending") stats[giveUp ? "gaveUp" : "finished"]++;
+    } catch (e) {
+      console.warn(`[voice-sweep] finish #${p.id} failed:`, (e as any)?.message);
+    }
+  }
+  // 2) alerts never sent (> 5 min old, transcript not pending)
+  const [unsent] = await pool.query<RowDataPacket[]>(
+    `SELECT id FROM communications
+     WHERE tenant_id = ? AND is_voicemail = 1 AND voicemail_notified_at IS NULL
+       AND (transcript_status IS NULL OR transcript_status <> 'pending'
+            OR created_at < (NOW() - INTERVAL 20 MINUTE))
+       AND created_at < (NOW() - INTERVAL 5 MINUTE)
+       AND created_at > (NOW() - INTERVAL 3 DAY)
+     ORDER BY id ASC LIMIT 25`,
+    [MORTGAGE_TENANT_ID],
+  );
+  for (const u of unsent) {
+    await sendVoicemailAlerts(Number(u.id));
+    stats.alerted++;
+  }
+  // 3) recover <Record> recordings Twilio has but we never stored (last 24h)
+  if (twilioClient) {
+    try {
+      const lines = await pool.query<RowDataPacket[]>(
+        `SELECT id, e164 FROM phone_lines WHERE tenant_id = ? AND removed_at IS NULL`,
+        [MORTGAGE_TENANT_ID],
+      );
+      const lineByDigits = new Map(
+        lines[0].map((l) => [plPhoneLast10(l.e164 as string), Number(l.id)]),
+      );
+      const recs = await twilioClient.recordings.list({
+        dateCreatedAfter: new Date(Date.now() - 24 * 3600_000),
+        limit: 100,
+      });
+      for (const rec of recs as any[]) {
+        if (rec.source !== "RecordVerb" || rec.status !== "completed") continue;
+        const [have] = await pool.query<RowDataPacket[]>(
+          `SELECT id FROM communications WHERE tenant_id = ? AND recording_sid = ? LIMIT 1`,
+          [MORTGAGE_TENANT_ID, rec.sid],
+        );
+        if (have.length) continue;
+        const call = await twilioClient.calls(rec.callSid).fetch().catch(() => null);
+        if (!call || call.direction !== "inbound") continue;
+        const lineId = lineByDigits.get(plPhoneLast10(call.to)) ?? null;
+        if (!lineId) continue; // not one of this tenant's lines
+        const id = await ingestVoicemailRecording({
+          recordingSid: rec.sid,
+          recordingUrl: `https://api.twilio.com/2010-04-01/Accounts/${rec.accountSid}/Recordings/${rec.sid}`,
+          durationSec: rec.duration != null ? parseInt(String(rec.duration), 10) : null,
+          callSid: rec.callSid,
+          from: call.from,
+          to: call.to,
+          lineId,
+          afterHours: false,
+          legacyTranscribe: false,
+        });
+        if (id) stats.recovered++;
+      }
+    } catch (e) {
+      console.warn("[voice-sweep] reconcile failed:", (e as any)?.message);
+    }
+  }
+  // 4) prune idempotency receipts
+  const [pr] = await pool.query<any>(
+    `DELETE FROM voice_webhook_receipts WHERE created_at < (NOW() - INTERVAL 30 DAY) LIMIT 1000`,
+  );
+  stats.pruned = Number(pr?.affectedRows || 0);
+  return stats;
+}
+
+
+// ── Phone lines: HTTP handlers ──────────────────────────────────────────────
+
+/** Expected Twilio webhook URLs for a line. */
+function expectedLineWebhooks() {
+  const base = getVoiceBaseUrl();
+  return {
+    voiceUrl: `${base}/api/voice/incoming`,
+    voiceFallbackUrl: `${base}/api/voice/fallback`,
+    statusCallback: `${base}/api/voice/call-status`,
+    smsUrl: `${base}/api/webhooks/inbound-sms`,
+  };
+}
+
+function serializePhoneLine(line: PhoneLineRow) {
+  return {
+    id: line.id,
+    e164: line.e164,
+    twilio_sid: line.twilio_sid,
+    friendly_name: line.friendly_name,
+    line_mode: line.line_mode,
+    owner_broker_id: line.owner_broker_id,
+    is_primary: !!line.is_primary,
+    is_active: !!line.is_active,
+    ring_timeout_sec: Number(line.ring_timeout_sec),
+    screen_cell_calls: !!line.screen_cell_calls,
+    voicemail_enabled: !!line.voicemail_enabled,
+    voicemail_max_seconds: Number(line.voicemail_max_seconds),
+    greeting_mode: line.greeting_mode,
+    greeting_text_en: line.greeting_text_en,
+    greeting_text_es: line.greeting_text_es,
+    greeting_audio_url: line.greeting_audio_url,
+    after_hours_greeting_mode: line.after_hours_greeting_mode,
+    after_hours_text_en: line.after_hours_text_en,
+    after_hours_text_es: line.after_hours_text_es,
+    after_hours_audio_url: line.after_hours_audio_url,
+    business_hours_enabled: !!line.business_hours_enabled,
+    timezone: line.timezone,
+    business_hours: sanitizeBusinessHours(line.business_hours_json),
+    holidays: sanitizeHolidays(line.holidays_json),
+    webhooks_configured_at: line.webhooks_configured_at
+      ? new Date(line.webhooks_configured_at).toISOString()
+      : null,
+    hours_state: lineHoursState(line),
+  };
+}
+
+/**
+ * GET /api/voice/phone-lines (admin)
+ * Lines + members + live Twilio webhook health + a setup checklist.
+ */
+const handleListPhoneLines: RequestHandler = async (_req, res) => {
+  try {
+    const [lineRows] = await pool.query<RowDataPacket[]>(
+      `SELECT ${PHONE_LINE_COLUMNS} FROM phone_lines
+       WHERE tenant_id = ? AND removed_at IS NULL ORDER BY is_primary DESC, id ASC`,
+      [MORTGAGE_TENANT_ID],
+    );
+    const expected = expectedLineWebhooks();
+    let twilioNumbers: any[] = [];
+    let twilioError: string | null = null;
+    if (twilioClient) {
+      try {
+        twilioNumbers = await twilioClient.incomingPhoneNumbers.list({ limit: 200 });
+      } catch (e: any) {
+        twilioError = e?.message || "Twilio request failed";
+      }
+    } else {
+      twilioError = "Twilio credentials are not configured";
+    }
+    const byDigits = new Map(
+      twilioNumbers.map((n) => [plPhoneLast10(n.phoneNumber), n]),
+    );
+    const lines = [];
+    for (const row of lineRows as PhoneLineRow[]) {
+      const n = byDigits.get(plPhoneLast10(row.e164));
+      const members = await getPhoneLineMembers(row.id);
+      lines.push({
+        ...serializePhoneLine(row),
+        members: members.map((m) => ({
+          broker_id: m.broker_id,
+          name: `${m.first_name} ${m.last_name}`.trim(),
+          role: m.role,
+          voice_available: !!m.voice_available,
+          ring_browser: !!m.ring_browser,
+          ring_cell: !!m.ring_cell,
+          cell_phone: m.cell_phone,
+          resolved_cell: m.resolved_cell,
+          notify_email: !!m.notify_email,
+          notify_sms: !!m.notify_sms,
+        })),
+        twilio: n
+          ? {
+              found: true,
+              sid: n.sid,
+              voice_url: n.voiceUrl || null,
+              voice_fallback_url: n.voiceFallbackUrl || null,
+              status_callback: n.statusCallback || null,
+              sms_url: n.smsUrl || null,
+              capabilities: {
+                voice: !!n.capabilities?.voice,
+                sms: !!n.capabilities?.sms,
+                mms: !!n.capabilities?.mms,
+              },
+              checks: {
+                voice: n.voiceUrl === expected.voiceUrl && !n.voiceApplicationSid,
+                fallback: n.voiceFallbackUrl === expected.voiceFallbackUrl,
+                status: n.statusCallback === expected.statusCallback,
+                sms: n.smsUrl === expected.smsUrl,
+              },
+            }
+          : { found: false },
+      });
+    }
+    const [brokerRows] = await pool.query<RowDataPacket[]>(
+      `SELECT id, first_name, last_name, role, call_forwarding_phone
+       FROM brokers WHERE tenant_id = ? AND status = 'active' ORDER BY first_name ASC`,
+      [MORTGAGE_TENANT_ID],
+    );
+    return res.json({
+      success: true,
+      lines,
+      brokers: brokerRows.map((b) => ({
+        id: Number(b.id),
+        name: `${b.first_name} ${b.last_name}`.trim(),
+        role: String(b.role),
+        call_forwarding_phone: (b.call_forwarding_phone as string | null) ?? null,
+      })),
+      expected_webhooks: expected,
+      setup: {
+        twilio_configured: !!twilioClient,
+        twilio_error: twilioError,
+        api_key_configured: !!(process.env.TWILIO_API_KEY && process.env.TWILIO_API_SECRET),
+        twiml_app_sid_pinned: !!process.env.TWILIO_TWIML_APP_SID,
+        app_url_configured: !!readAppUrlEnv(process.env.APP_URL),
+        voicemail_transcription: voicemailTranscribeMode(),
+        cron_secret_configured: !!process.env.CRON_SECRET,
+      },
+    });
+  } catch (err) {
+    console.error("[handleListPhoneLines] Error:", err);
+    return res.status(500).json({ success: false, error: "Failed to load phone lines" });
+  }
+};
+
+function cleanGreetingText(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  const s = String(v).replace(/\s+/g, " ").trim();
+  return s ? s.slice(0, PHONE_LINE_LIMITS.greetingTextMax) : null;
+}
+
+/** PUT /api/voice/phone-lines/:id (admin) — validated settings update. */
+const handleUpdatePhoneLine: RequestHandler = async (req, res) => {
+  try {
+    const id = parseInt(String(req.params.id), 10);
+    const line = await getPhoneLineById(id);
+    if (!line) return res.status(404).json({ success: false, error: "Line not found" });
+    const b = req.body || {};
+    const sets: string[] = [];
+    const vals: unknown[] = [];
+    const set = (col: string, v: unknown) => {
+      sets.push(`${col} = ?`);
+      vals.push(v);
+    };
+    if (b.friendly_name !== undefined) {
+      const name = String(b.friendly_name || "").trim().slice(0, 120);
+      if (!name)
+        return res.status(400).json({ success: false, error: "Line name is required" });
+      set("friendly_name", name);
+    }
+    if (b.ring_timeout_sec !== undefined)
+      set(
+        "ring_timeout_sec",
+        clampInt(b.ring_timeout_sec, PHONE_LINE_LIMITS.ringTimeoutMin, PHONE_LINE_LIMITS.ringTimeoutMax, 25),
+      );
+    if (b.voicemail_max_seconds !== undefined)
+      set(
+        "voicemail_max_seconds",
+        clampInt(
+          b.voicemail_max_seconds,
+          PHONE_LINE_LIMITS.voicemailMaxSecondsMin,
+          PHONE_LINE_LIMITS.voicemailMaxSecondsMax,
+          180,
+        ),
+      );
+    for (const k of ["screen_cell_calls", "voicemail_enabled", "business_hours_enabled", "is_active"] as const) {
+      if (b[k] !== undefined) {
+        if (typeof b[k] !== "boolean")
+          return res.status(400).json({ success: false, error: `${k} must be a boolean` });
+        if (k === "is_active" && !b[k] && line.is_primary)
+          return res.status(400).json({ success: false, error: "The main line can't be deactivated" });
+        set(k, b[k] ? 1 : 0);
+      }
+    }
+    for (const k of ["greeting_mode", "after_hours_greeting_mode"] as const) {
+      if (b[k] !== undefined) {
+        if (b[k] !== "tts" && b[k] !== "audio")
+          return res.status(400).json({ success: false, error: `${k} must be tts or audio` });
+        const urlCol = k === "greeting_mode" ? "greeting_audio_url" : "after_hours_audio_url";
+        if (b[k] === "audio" && !isPlayableGreetingUrl((line as any)[urlCol]))
+          return res.status(400).json({ success: false, error: "Upload or record a greeting before switching to audio" });
+        set(k, b[k]);
+      }
+    }
+    for (const k of ["greeting_text_en", "greeting_text_es", "after_hours_text_en", "after_hours_text_es"] as const) {
+      if (b[k] !== undefined) set(k, cleanGreetingText(b[k]));
+    }
+    if (b.timezone !== undefined) {
+      if (!isValidTimeZone(String(b.timezone)))
+        return res.status(400).json({ success: false, error: "Invalid timezone" });
+      set("timezone", String(b.timezone));
+    }
+    if (b.business_hours !== undefined)
+      set("business_hours_json", JSON.stringify(sanitizeBusinessHours(b.business_hours)));
+    if (b.holidays !== undefined)
+      set("holidays_json", JSON.stringify(sanitizeHolidays(b.holidays)));
+    if (!sets.length)
+      return res.status(400).json({ success: false, error: "No fields to update" });
+    vals.push(id, MORTGAGE_TENANT_ID);
+    await pool.query(`UPDATE phone_lines SET ${sets.join(", ")} WHERE id = ? AND tenant_id = ?`, vals);
+    const updated = await getPhoneLineById(id);
+    return res.json({ success: true, line: updated ? serializePhoneLine(updated) : null });
+  } catch (err) {
+    console.error("[handleUpdatePhoneLine] Error:", err);
+    return res.status(500).json({ success: false, error: "Failed to update line" });
+  }
+};
+
+/** PUT /api/voice/phone-lines/:id/members (admin) — replace the ring group. */
+const handleUpdatePhoneLineMembers: RequestHandler = async (req, res) => {
+  const conn = await pool.getConnection();
+  try {
+    const id = parseInt(String(req.params.id), 10);
+    const line = await getPhoneLineById(id);
+    if (!line) return res.status(404).json({ success: false, error: "Line not found" });
+    const list = Array.isArray(req.body?.members) ? req.body.members : null;
+    if (!list) return res.status(400).json({ success: false, error: "members must be an array" });
+    if (list.length > 25)
+      return res.status(400).json({ success: false, error: "A line can have at most 25 members" });
+    const ownDigits = await getOwnLineDigits();
+    const clean: Array<{
+      broker_id: number; ring_browser: number; ring_cell: number;
+      cell_phone: string | null; notify_email: number; notify_sms: number; sort_order: number;
+    }> = [];
+    const seen = new Set<number>();
+    for (const [i, m] of list.entries()) {
+      const bid = parseInt(String(m?.broker_id), 10);
+      if (!Number.isFinite(bid) || seen.has(bid)) continue;
+      seen.add(bid);
+      let cell: string | null = null;
+      if (m.cell_phone) {
+        cell = normalizeUsE164(String(m.cell_phone));
+        if (!cell)
+          return res.status(400).json({ success: false, error: `Invalid cell number for member #${bid}` });
+        if (ownDigits.has(plPhoneLast10(cell)))
+          return res.status(400).json({ success: false, error: "A cell number can't be one of the company's own lines (call loop)" });
+      }
+      clean.push({
+        broker_id: bid,
+        ring_browser: m.ring_browser === false ? 0 : 1,
+        ring_cell: m.ring_cell ? 1 : 0,
+        cell_phone: cell,
+        notify_email: m.notify_email === false ? 0 : 1,
+        notify_sms: m.notify_sms ? 1 : 0,
+        sort_order: i,
+      });
+    }
+    if (clean.length) {
+      const [valid] = await pool.query<RowDataPacket[]>(
+        `SELECT id, call_forwarding_phone FROM brokers
+         WHERE tenant_id = ? AND status = 'active' AND id IN (${clean.map(() => "?").join(",")})`,
+        [MORTGAGE_TENANT_ID, ...clean.map((c) => c.broker_id)],
+      );
+      const validMap = new Map(valid.map((v) => [Number(v.id), v]));
+      for (const c of clean) {
+        const b = validMap.get(c.broker_id);
+        if (!b) return res.status(400).json({ success: false, error: `User #${c.broker_id} is not an active team member` });
+        if ((c.ring_cell || c.notify_sms) && !c.cell_phone && !normalizeUsE164(b.call_forwarding_phone))
+          return res.status(400).json({ success: false, error: "Add a cell number for members who ring on cell or get SMS alerts" });
+      }
+    }
+    await conn.beginTransaction();
+    await conn.query(`DELETE FROM phone_line_members WHERE tenant_id = ? AND line_id = ?`, [MORTGAGE_TENANT_ID, id]);
+    for (const c of clean) {
+      await conn.query(
+        `INSERT INTO phone_line_members
+           (tenant_id, line_id, broker_id, ring_browser, ring_cell, cell_phone, notify_email, notify_sms, sort_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [MORTGAGE_TENANT_ID, id, c.broker_id, c.ring_browser, c.ring_cell, c.cell_phone, c.notify_email, c.notify_sms, c.sort_order],
+      );
+    }
+    await conn.commit();
+    return res.json({ success: true, count: clean.length });
+  } catch (err) {
+    await conn.rollback().catch(() => undefined);
+    console.error("[handleUpdatePhoneLineMembers] Error:", err);
+    return res.status(500).json({ success: false, error: "Failed to update members" });
+  } finally {
+    conn.release();
+  }
+};
+
+/**
+ * POST /api/voice/phone-lines/:id/connect (admin)
+ * Points the Twilio number's voice, fallback, call-status and SMS webhooks at
+ * this app. Refuses to take over a number wired to another app unless
+ * { take_over: true }.
+ */
+const handleConnectPhoneLine: RequestHandler = async (req, res) => {
+  try {
+    if (!twilioClient)
+      return res.status(503).json({ success: false, error: "Twilio not configured" });
+    const id = parseInt(String(req.params.id), 10);
+    const line = await getPhoneLineById(id);
+    if (!line) return res.status(404).json({ success: false, error: "Line not found" });
+    const numbers = await twilioClient.incomingPhoneNumbers.list({ phoneNumber: line.e164, limit: 5 });
+    const n = numbers[0];
+    if (!n)
+      return res.status(404).json({ success: false, error: `${line.e164} is not in this Twilio account` });
+    const expected = expectedLineWebhooks();
+    const ourHost = new URL(getVoiceBaseUrl()).host;
+    const currentHost = (() => {
+      try { return n.voiceUrl ? new URL(n.voiceUrl).host : null; } catch { return null; }
+    })();
+    if ((n.voiceApplicationSid || (currentHost && currentHost !== ourHost)) && req.body?.take_over !== true) {
+      return res.status(409).json({
+        success: false,
+        error: "This number is wired to another app. Confirm take-over to point it here.",
+        current: { voice_url: n.voiceUrl || null, voice_application_sid: n.voiceApplicationSid || null },
+      });
+    }
+    await twilioClient.incomingPhoneNumbers(n.sid).update({
+      voiceApplicationSid: "",
+      voiceUrl: expected.voiceUrl,
+      voiceMethod: "POST",
+      voiceFallbackUrl: expected.voiceFallbackUrl,
+      voiceFallbackMethod: "POST",
+      statusCallback: expected.statusCallback,
+      statusCallbackMethod: "POST",
+      smsUrl: expected.smsUrl,
+      smsMethod: "POST",
+    } as any);
+    await pool.query(
+      `UPDATE phone_lines SET twilio_sid = ?, webhooks_configured_at = NOW() WHERE id = ? AND tenant_id = ?`,
+      [n.sid, id, MORTGAGE_TENANT_ID],
+    );
+    return res.json({ success: true, sid: n.sid, webhooks: expected });
+  } catch (err: any) {
+    console.error("[handleConnectPhoneLine] Error:", err);
+    return res.status(500).json({ success: false, error: err?.message || "Failed to connect number" });
+  }
+};
+
+const greetingUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: PHONE_LINE_LIMITS.greetingAudioMaxBytes },
+});
+
+/**
+ * POST /api/voice/phone-lines/:id/greeting?kind=regular|after_hours (admin)
+ * multipart "file": MP3 or WAV (sniffed from bytes). Stored on the CDN,
+ * then the line switches that greeting to audio.
+ */
+const handleUploadLineGreeting: RequestHandler = async (req, res) => {
+  try {
+    const id = parseInt(String(req.params.id), 10);
+    const kind = req.query.kind === "after_hours" ? "after_hours" : "regular";
+    const line = await getPhoneLineById(id);
+    if (!line) return res.status(404).json({ success: false, error: "Line not found" });
+    const file = (req as any).file as Express.Multer.File | undefined;
+    if (!file?.buffer?.length)
+      return res.status(400).json({ success: false, error: "No audio file provided" });
+    const fmt = sniffGreetingAudio(new Uint8Array(file.buffer));
+    if (!fmt)
+      return res.status(400).json({ success: false, error: "Greeting must be an MP3 or WAV file" });
+    const phpEndpoint =
+      process.env.MMS_UPLOAD_ENDPOINT || "https://disruptinglabs.com/data/api/uploadMMS.php";
+    const phpSecret = process.env.MMS_UPLOAD_SECRET;
+    if (!phpSecret)
+      return res.status(503).json({ success: false, error: "Media upload not configured (MMS_UPLOAD_SECRET missing)" });
+    const mime = fmt === "mp3" ? "audio/mpeg" : "audio/wav";
+    const ab = file.buffer.buffer.slice(
+      file.buffer.byteOffset,
+      file.buffer.byteOffset + file.buffer.byteLength,
+    ) as ArrayBuffer;
+    const form = new FormData();
+    form.append("file", new Blob([ab], { type: mime }), `greeting-line${id}-${kind}-${Date.now()}.${fmt}`);
+    const up = await fetch(phpEndpoint, {
+      method: "POST",
+      headers: { "X-Api-Key": phpSecret },
+      body: form,
+      signal: AbortSignal.timeout(30_000),
+    });
+    const data = (await up.json().catch(() => ({}))) as any;
+    if (!up.ok || !data?.success || !isPlayableGreetingUrl(data.url)) {
+      console.error("[handleUploadLineGreeting] upload failed:", up.status, data?.error);
+      return res.status(502).json({ success: false, error: data?.error || "Upload failed" });
+    }
+    const [urlCol, modeCol] =
+      kind === "after_hours"
+        ? ["after_hours_audio_url", "after_hours_greeting_mode"]
+        : ["greeting_audio_url", "greeting_mode"];
+    await pool.query(
+      `UPDATE phone_lines SET ${urlCol} = ?, ${modeCol} = 'audio' WHERE id = ? AND tenant_id = ?`,
+      [String(data.url).slice(0, 500), id, MORTGAGE_TENANT_ID],
+    );
+    const updated = await getPhoneLineById(id);
+    return res.json({ success: true, url: data.url, line: updated ? serializePhoneLine(updated) : null });
+  } catch (err) {
+    console.error("[handleUploadLineGreeting] Error:", err);
+    return res.status(500).json({ success: false, error: "Failed to upload greeting" });
+  }
+};
+
+/** DELETE /api/voice/phone-lines/:id/greeting?kind=… (admin) — back to text-to-speech. */
+const handleDeleteLineGreeting: RequestHandler = async (req, res) => {
+  try {
+    const id = parseInt(String(req.params.id), 10);
+    const kind = req.query.kind === "after_hours" ? "after_hours" : "regular";
+    const [urlCol, modeCol] =
+      kind === "after_hours"
+        ? ["after_hours_audio_url", "after_hours_greeting_mode"]
+        : ["greeting_audio_url", "greeting_mode"];
+    await pool.query(
+      `UPDATE phone_lines SET ${urlCol} = NULL, ${modeCol} = 'tts' WHERE id = ? AND tenant_id = ?`,
+      [id, MORTGAGE_TENANT_ID],
+    );
+    const updated = await getPhoneLineById(id);
+    return res.json({ success: true, line: updated ? serializePhoneLine(updated) : null });
+  } catch (err) {
+    console.error("[handleDeleteLineGreeting] Error:", err);
+    return res.status(500).json({ success: false, error: "Failed to remove greeting" });
+  }
+};
+
+/** Can this broker see this call/voicemail row? */
+async function canAccessCallRow(
+  brokerId: number,
+  role: string | undefined,
+  row: { phone_line_id: number | null; to_broker_id: number | null; from_broker_id: number | null },
+): Promise<boolean> {
+  if (hasGlobalFileAccess(role)) return true;
+  if (row.to_broker_id === brokerId || row.from_broker_id === brokerId) return true;
+  if (row.phone_line_id) {
+    const [m] = await pool.query<RowDataPacket[]>(
+      `SELECT 1 FROM phone_line_members WHERE tenant_id = ? AND line_id = ? AND broker_id = ? LIMIT 1`,
+      [MORTGAGE_TENANT_ID, row.phone_line_id, brokerId],
+    );
+    if (m.length) return true;
+  }
+  // Unattributed rows (legacy shared line) stay visible to the office.
+  return !row.phone_line_id && !row.to_broker_id && !row.from_broker_id;
+}
+
+/** POST /api/voice/voicemails/:id/heard — mark a voicemail listened to. */
+const handleMarkVoicemailHeard: RequestHandler = async (req, res) => {
+  try {
+    const brokerId = Number((req as any).brokerId);
+    const id = parseInt(String(req.params.id), 10);
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT id, conversation_id, phone_line_id, to_broker_id, from_broker_id, voicemail_heard_at
+       FROM communications WHERE id = ? AND tenant_id = ? AND is_voicemail = 1 LIMIT 1`,
+      [id, MORTGAGE_TENANT_ID],
+    );
+    const row = rows[0];
+    if (!row) return res.status(404).json({ success: false, error: "Voicemail not found" });
+    if (!(await canAccessCallRow(brokerId, (req as any).brokerRole, row as any)))
+      return res.status(403).json({ success: false, error: "Access denied" });
+    if (!row.voicemail_heard_at) {
+      await pool.query(
+        `UPDATE communications SET voicemail_heard_at = NOW(), voicemail_heard_by = ?
+         WHERE id = ? AND tenant_id = ? AND voicemail_heard_at IS NULL`,
+        [brokerId, id, MORTGAGE_TENANT_ID],
+      );
+      await publishToAbly("voice:voicemail", "heard", {
+        commId: id,
+        conversationId: row.conversation_id,
+        heardBy: brokerId,
+      }).catch(() => undefined);
+    }
+    return res.json({ success: true });
+  } catch (err) {
+    console.error("[handleMarkVoicemailHeard] Error:", err);
+    return res.status(500).json({ success: false, error: "Failed to update voicemail" });
+  }
+};
+
+/** POST /api/voice/voicemails/:id/retranscribe (admin) */
+const handleRetranscribeVoicemail: RequestHandler = async (req, res) => {
+  try {
+    const id = parseInt(String(req.params.id), 10);
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT recording_sid, transcript_status FROM communications
+       WHERE id = ? AND tenant_id = ? AND is_voicemail = 1 LIMIT 1`,
+      [id, MORTGAGE_TENANT_ID],
+    );
+    const row = rows[0];
+    if (!row?.recording_sid)
+      return res.status(404).json({ success: false, error: "Voicemail recording not found" });
+    if (row.transcript_status === "pending") {
+      const st = await finishVoicemailIntelTranscript(id);
+      return res.json({ success: true, transcript_status: st });
+    }
+    voicemailIntelBlockedUntil = 0;
+    const st = await requestVoicemailIntelTranscripts(String(row.recording_sid), id);
+    return res.json({ success: st === "pending", transcript_status: st });
+  } catch (err) {
+    console.error("[handleRetranscribeVoicemail] Error:", err);
+    return res.status(500).json({ success: false, error: "Failed to retry transcription" });
+  }
+};
+
+/**
+ * POST /api/voice/voicemail-intel — Voice Intelligence "transcript available"
+ * webhook. Not trusted on its own: the transcript is re-read from Twilio and
+ * must match the SIDs we stored for that voicemail.
+ */
+const handleVoicemailIntelWebhook: RequestHandler = async (req, res) => {
+  try {
+    const sid = String(req.body?.transcript_sid || req.body?.TranscriptSid || "");
+    const key = String(req.body?.customer_key || req.body?.CustomerKey || "");
+    const m = /^comm-(\d+)$/.exec(key);
+    if (!/^GT[0-9a-f]{32}$/i.test(sid) || !m) return res.sendStatus(204);
+    const commId = parseInt(m[1], 10);
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT transcript_meta FROM communications WHERE id = ? AND tenant_id = ? AND is_voicemail = 1 LIMIT 1`,
+      [commId, MORTGAGE_TENANT_ID],
+    );
+    const raw = rows[0]?.transcript_meta;
+    const meta = typeof raw === "string" ? JSON.parse(raw) : raw;
+    const known = Object.values((meta?.sids || {}) as Record<string, string>);
+    if (!known.includes(sid)) return res.sendStatus(204);
+    await finishVoicemailIntelTranscript(commId);
+    return res.sendStatus(204);
+  } catch (err) {
+    console.error("[handleVoicemailIntelWebhook] Error:", err);
+    return res.sendStatus(500);
+  }
+};
+
+/**
+ * POST /api/voice/call-status — number-level statusCallback (final call state).
+ * Calls that ended without being answered or leaving a voicemail become 'missed'.
+ */
+const handleCallStatusWebhook: RequestHandler = async (req, res) => {
+  try {
+    const callSid = String(req.body?.CallSid || "");
+    const status = String(req.body?.CallStatus || "");
+    if (!callSid || !["completed", "busy", "no-answer", "failed", "canceled"].includes(status))
+      return res.sendStatus(204);
+    await pool.query(
+      `UPDATE communications
+       SET call_status = CASE WHEN call_status IN ('ringing', 'after_hours') THEN 'missed'
+                              WHEN call_status = 'answered' THEN 'completed'
+                              ELSE call_status END
+       WHERE tenant_id = ? AND external_id = ? AND communication_type = 'call' AND is_voicemail = 0`,
+      [MORTGAGE_TENANT_ID, callSid],
+    );
+    return res.sendStatus(204);
+  } catch (err) {
+    console.error("[handleCallStatusWebhook] Error:", err);
+    return res.sendStatus(500);
+  }
+};
+
+/**
+ * POST /api/voice/fallback — Twilio's voiceFallbackUrl. Runs when /incoming
+ * errors or times out. No DB access: always takes a message; the recording is
+ * stored by the callback or, if that fails too, by the reconcile sweep.
+ */
+const handleVoiceFallback: RequestHandler = (req, res) => {
+  res.set("Content-Type", "text/xml");
+  console.error(
+    "[voice-fallback] primary webhook failed",
+    JSON.stringify({
+      CallSid: req.body?.CallSid,
+      ErrorCode: req.body?.ErrorCode,
+      ErrorUrl: req.body?.ErrorUrl,
+    }),
+  );
+  const base = getVoiceBaseUrl();
+  const qs = new URLSearchParams({
+    from: String(req.body?.From || ""),
+    to: String(req.body?.To || ""),
+    call: String(req.body?.CallSid || ""),
+    ah: "0",
+  }).toString();
+  const twiml = new twilio.twiml.VoiceResponse();
+  twiml.say(
+    { voice: VOICE_TTS_EN },
+    "Thank you for calling. We're unable to answer right now. Please leave your name, number, and a brief message after the tone.",
+  );
+  twiml.record({
+    action: `${base}/api/voice/voicemail-complete`,
+    method: "POST",
+    maxLength: 180,
+    finishOnKey: "#",
+    playBeep: true,
+    timeout: 6,
+    recordingStatusCallback: `${base}/api/voice/voicemail-recording?${qs}`,
+    recordingStatusCallbackMethod: "POST",
+    recordingStatusCallbackEvent: ["completed"],
+  } as any);
+  twiml.say({ voice: VOICE_TTS_EN }, "Goodbye.");
+  twiml.hangup();
+  return res.send(twiml.toString());
+};
+
+/** GET|POST /api/cron/voice-sweep (CRON_SECRET) — run every 5 minutes. */
+const handleVoiceSweepCron: RequestHandler = async (req, res) => {
+  if (!isAuthorizedCron(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
+  try {
+    const stats = await runVoiceSweep();
+    return res.json({ success: true, ...stats });
+  } catch (err) {
+    console.error("[voice-sweep] Error:", err);
+    return res.status(500).json({ success: false, error: "Sweep failed" });
+  }
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // VOICE / CALLING  (Twilio Voice SDK + REST)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -36406,8 +38541,10 @@ const handleVoiceToken: RequestHandler = async (req, res) => {
  */
 const handleVoiceTwiml: RequestHandler = async (req, res) => {
   const To = (req.body?.To || req.query?.To) as string | undefined;
-  // The identity is "broker_{id}" — passed by the Twilio SDK as the caller identity
-  const identity = (req.body?.Called || req.body?.Identity || "") as string;
+  // Browser SDK calls arrive as From/Caller = "client:broker_{id}".
+  const identity = String(
+    req.body?.From || req.body?.Caller || req.body?.Identity || "",
+  );
 
   res.setHeader("Content-Type", "text/xml");
 
@@ -36415,6 +38552,44 @@ const handleVoiceTwiml: RequestHandler = async (req, res) => {
     return res.send(
       "<Response><Say>Missing destination number.</Say></Response>",
     );
+  }
+
+  // The caller must be an active team member (tokens live up to an hour).
+  const callerBrokerMatch = identity.match(/broker_(\d+)/);
+  if (!callerBrokerMatch) {
+    return res.send(
+      "<Response><Say>This call could not be placed.</Say><Hangup/></Response>",
+    );
+  }
+  const [activeRows] = await pool
+    .query<RowDataPacket[]>(
+      `SELECT id FROM brokers WHERE id = ? AND tenant_id = ? AND status = 'active' LIMIT 1`,
+      [parseInt(callerBrokerMatch[1], 10), MORTGAGE_TENANT_ID],
+    )
+    .catch(() => [[{ id: 0 }]] as any);
+  if (!activeRows.length) {
+    return res.send(
+      "<Response><Say>Your account can no longer place calls.</Say><Hangup/></Response>",
+    );
+  }
+
+  // Toll-fraud guard: US/Canada domestic only (no premium, Caribbean, 911).
+  const isClientTarget = /^client:/i.test(To);
+  let dialTo = To;
+  if (!isClientTarget) {
+    const dest = checkOutboundDestination(To);
+    if ("reason" in dest) {
+      const msg =
+        dest.reason === "emergency"
+          ? "Emergency calls can't be placed from the CRM. Please hang up and dial 9 1 1 from a regular phone."
+          : dest.reason === "invalid"
+            ? "That number isn't a valid US phone number."
+            : "Calls to that destination aren't allowed from the CRM.";
+      return res.send(
+        `<Response><Say>${msg}</Say><Hangup/></Response>`,
+      );
+    }
+    dialTo = (dest as { ok: true; e164: string }).e164;
   }
 
   // Billing gate for outbound PSTN calls only. Inbound calls and browser-to-browser
@@ -36461,12 +38636,10 @@ const handleVoiceTwiml: RequestHandler = async (req, res) => {
 
   const VoiceResponse = twilio.twiml.VoiceResponse;
   const twiml = new VoiceResponse();
+  // Live calls are NOT recorded (two-party consent, California) — only voicemail is.
   const dial = twiml.dial({
     callerId,
     timeout: 30,
-    record: "record-from-answer-dual",
-    recordingStatusCallback: `${getVoiceBaseUrl()}/api/voice/recording-status`,
-    recordingStatusCallbackMethod: "POST",
     // answerOnBridge: true keeps the ringing audio flowing until the callee answers,
     // preventing a silent gap and ensuring early media (ringback) works correctly.
     answerOnBridge: true,
@@ -36476,7 +38649,8 @@ const handleVoiceTwiml: RequestHandler = async (req, res) => {
   } as any);
   // Using <Number> with statusCallback lets Twilio send us call-status events.
   // No codec attribute here — codec negotiation is handled by the SDK (Opus preferred).
-  dial.number({}, To);
+  if (isClientTarget) dial.client(dialTo.replace(/^client:/i, ""));
+  else dial.number({}, dialTo);
 
   return res.send(twiml.toString());
 };
@@ -36841,6 +39015,61 @@ const handleDialStatus: RequestHandler = async (req, res) => {
       }),
     );
 
+    // ── Phone-line calls (dial was built by buildLineIncomingTwiml) ──
+    const lineId = parseInt(String(req.query?.line || ""), 10);
+    if (Number.isFinite(lineId) && lineId > 0) {
+      const line = await getPhoneLineById(lineId);
+      const outcome = classifyDialOutcome(dialCallStatus);
+      if (callSid)
+        await pool
+          .query(
+            `UPDATE communications
+             SET call_status = ?, delivery_status = ?
+             WHERE tenant_id = ? AND external_id = ? AND communication_type = 'call'`,
+            [
+              outcome.status,
+              outcome.status === "answered" ? "delivered" : "failed",
+              MORTGAGE_TENANT_ID,
+              callSid,
+            ],
+          )
+          .catch((e) => console.warn("[dial-status] status update failed:", e));
+      if (outcome.status === "answered") {
+        await publishToAbly("voice:incoming", "call-answered", { callSid });
+        return res.status(200).send("<Response></Response>");
+      }
+      await publishToAbly("voice:incoming", "call-ended", {
+        callSid,
+        status: outcome.status,
+      }).catch(() => undefined);
+      if (outcome.status === "missed") {
+        // Caller hung up while ringing — bell for the ring group, no voicemail.
+        const members = line ? await getPhoneLineMembers(line.id) : [];
+        const from = String(req.body?.From || "");
+        await createBrokerNotification({
+          brokerIds: members.map((m) => m.broker_id),
+          notifyAllAdminsOnEmpty: true,
+          title: `Missed call from ${formatUsPhone(from) || "Unknown"}`,
+          message: line?.friendly_name ?? "Phone line",
+          category: "call",
+          type: "warning",
+          actionUrl: `/admin/conversations?conversation=${encodeURIComponent(`conv_phone_${from.replace(/\D/g, "")}`)}`,
+        });
+        return res.status(200).send("<Response><Hangup/></Response>");
+      }
+      const twiml = new twilio.twiml.VoiceResponse();
+      if (!line) {
+        return handleVoiceFallback(req, res, () => undefined);
+      }
+      appendLineVoicemail(twiml, line, {
+        afterHours: false,
+        callSid,
+        from: String(req.body?.From || ""),
+        to: line.e164,
+      });
+      return res.status(200).send(twiml.toString());
+    }
+
     // Answered → notify and end the call gracefully.
     // Note: Twilio may send "completed" for a real answered+finished call.
     if (
@@ -36911,12 +39140,16 @@ const handleDialStatus: RequestHandler = async (req, res) => {
     // the voicemail row is correctly attributed to the inbound caller.
     const callerFrom = (req.body?.From as string) || "";
     const callerTo = calledNumber || "";
-    const cbQs = `?from=${encodeURIComponent(callerFrom)}&to=${encodeURIComponent(callerTo)}`;
+    const legacyTranscribe =
+      settings.transcribe && voicemailTranscribeMode() === "legacy";
+    const cbQs = `?from=${encodeURIComponent(callerFrom)}&to=${encodeURIComponent(callerTo)}&call=${encodeURIComponent(callSid)}${legacyTranscribe ? "&lt=1" : ""}`;
 
     twiml.record({
       action: `${getVoiceBaseUrl()}/api/voice/voicemail-complete`,
       method: "POST",
-      maxLength: settings.maxSeconds,
+      maxLength: legacyTranscribe
+        ? Math.min(settings.maxSeconds, 120)
+        : settings.maxSeconds,
       finishOnKey: "#",
       playBeep: true,
       trim: "trim-silence",
@@ -36924,8 +39157,8 @@ const handleDialStatus: RequestHandler = async (req, res) => {
       recordingStatusCallback: `${getVoiceBaseUrl()}/api/voice/voicemail-recording${cbQs}`,
       recordingStatusCallbackMethod: "POST",
       recordingStatusCallbackEvent: ["completed"],
-      transcribe: settings.transcribe,
-      transcribeCallback: settings.transcribe
+      transcribe: legacyTranscribe,
+      transcribeCallback: legacyTranscribe
         ? `${getVoiceBaseUrl()}/api/voice/voicemail-transcription${cbQs}`
         : undefined,
     } as any);
@@ -37083,6 +39316,8 @@ const handleCallScreen: RequestHandler = (req, res) => {
   // IMPORTANT: the action URL must return empty <Response/> so Twilio bridges
   // the call after the keypress. Without action, Twilio re-requests this same
   // URL and the call never connects.
+  const screenLineId = parseInt(String(req.query?.line || ""), 10);
+  const screenFrom = String(req.query?.from || "");
   const gather = twiml.gather({
     numDigits: 1,
     timeout: 8,
@@ -37091,8 +39326,15 @@ const handleCallScreen: RequestHandler = (req, res) => {
   });
   gather.say(
     { voice: "Polly.Joanna" },
-    "Incoming call. Press any key to answer.",
+    Number.isFinite(screenLineId) && screenLineId > 0
+      ? `Business call from ${spokenDigits(screenFrom)}. Press 1 to accept.`
+      : "Incoming call. Press any key to answer.",
   );
+  if (Number.isFinite(screenLineId) && screenLineId > 0) {
+    // Second chance before falling through to the office voicemail.
+    gather.pause({ length: 1 });
+    gather.say({ voice: "Polly.Joanna" }, "Press 1 to accept the call.");
+  }
   // No key pressed within timeout → hang up this forwarded leg so Twilio
   // continues ringing browser clients and eventually hits CRM voicemail.
   twiml.hangup();
@@ -37133,9 +39375,11 @@ function buildVoicemailEmailHtml(params: {
   callerNumber: string;
   durationSec: number | null;
   transcriptionText: string;
+  /** CRM link to the conversation (never a raw Twilio recording URL). */
   recordingUrl: string;
   receivedAt: Date;
   companyName: string;
+  lineName?: string;
 }): string {
   const {
     bankerName,
@@ -37146,6 +39390,11 @@ function buildVoicemailEmailHtml(params: {
     receivedAt,
     companyName,
   } = params;
+  const escapeHtml = (v: string) =>
+    v.replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!,
+    );
+  const lineLabel = params.lineName ? escapeHtml(params.lineName) : "your line";
 
   const timeFormatted = receivedAt.toLocaleString("en-US", {
     month: "short",
@@ -37163,12 +39412,10 @@ function buildVoicemailEmailHtml(params: {
 
   const transcriptBlock =
     transcriptionText.trim().length > 0
-      ? transcriptionText.trim()
-      : '<em style="color:#9AA5B1;">No transcript available.</em>';
+      ? escapeHtml(transcriptionText.trim())
+      : '<em style="color:#9AA5B1;">No transcript available — open the CRM to listen.</em>';
 
-  const mp3Url = recordingUrl.endsWith(".mp3")
-    ? recordingUrl
-    : `${recordingUrl}.mp3`;
+  const mp3Url = escapeHtml(recordingUrl);
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -37201,7 +39448,7 @@ function buildVoicemailEmailHtml(params: {
             <td style="padding:28px 32px 0;">
 
               <p style="margin:0 0 20px;color:#3E4C59;font-size:14px;line-height:1.6;">
-                Hi <strong style="color:#1F2933;">${bankerName}</strong>, you have a new voicemail on your personal line.
+                Hi <strong style="color:#1F2933;">${bankerName}</strong>, you have a new voicemail on ${lineLabel}.
               </p>
 
               <!-- Caller info card -->
@@ -37212,7 +39459,7 @@ function buildVoicemailEmailHtml(params: {
                     <table width="100%" cellpadding="0" cellspacing="0" border="0">
                       <tr>
                         <td style="padding:5px 0;color:#64748B;font-size:13px;width:120px;">Caller</td>
-                        <td style="padding:5px 0;color:#1F2933;font-size:15px;font-weight:700;">${callerNumber}</td>
+                        <td style="padding:5px 0;color:#1F2933;font-size:15px;font-weight:700;">${escapeHtml(callerNumber)}</td>
                       </tr>
                       <tr>
                         <td style="padding:5px 0;color:#64748B;font-size:13px;">Received</td>
@@ -37239,7 +39486,7 @@ function buildVoicemailEmailHtml(params: {
                   <td align="center">
                       <a href="${mp3Url}"
                         style="display:inline-block;background-color:#0A2F52;color:#ffffff;text-decoration:none;padding:14px 44px;border-radius:10px;font-weight:700;font-size:15px;letter-spacing:0.3px;">
-                      ▶&nbsp; Listen to Recording
+                      ▶&nbsp; Listen in CRM
                     </a>
                   </td>
                 </tr>
@@ -37282,43 +39529,22 @@ const handleVoicemailRecording: RequestHandler = async (req, res) => {
       RecordingSid,
       From,
       To,
-    } = req.body as {
-      CallSid?: string;
-      RecordingUrl?: string;
-      RecordingDuration?: string;
-      RecordingStatus?: string;
-      RecordingSid?: string;
-      From?: string;
-      To?: string;
-    };
+    } = req.body as Record<string, string | undefined>;
 
-    if (RecordingStatus !== "completed" || !RecordingUrl) {
+    if (RecordingStatus !== "completed" || !RecordingUrl || !RecordingSid) {
       return res.sendStatus(204);
     }
 
-    const mp3Url = RecordingUrl.endsWith(".mp3")
-      ? RecordingUrl
-      : `${RecordingUrl}.mp3`;
-    const durationSec = RecordingDuration
-      ? parseInt(RecordingDuration, 10)
-      : null;
-
-    // Skip ultra-short hang-ups (< 2s of audio)
-    if (durationSec !== null && durationSec < 2) {
-      return res.sendStatus(204);
-    }
-
-    // Twilio's recordingStatusCallback body does NOT include From/To by
-    // default — we forward them via query string from handleDialStatus.
-    // Fall back to Twilio API lookup using CallSid if missing for any reason.
-    let callerNumber = (req.query?.from as string) || From || "";
-    let calledNumber: string | null = (req.query?.to as string) || To || null;
-
+    // recordingStatusCallback bodies omit From/To — they ride on the query
+    // string (set when the <Record> TwiML was built); fall back to Twilio.
+    let callerNumber = String(req.query?.from || From || "");
+    let calledNumber = String(req.query?.to || To || "");
+    const parentCallSid = String(req.query?.call || CallSid || "");
     if ((!callerNumber || !calledNumber) && CallSid && twilioClient) {
       try {
         const call = await twilioClient.calls(CallSid).fetch();
         if (!callerNumber) callerNumber = call.from || "";
-        if (!calledNumber) calledNumber = call.to || null;
+        if (!calledNumber) calledNumber = call.to || "";
       } catch (e) {
         console.warn(
           "[handleVoicemailRecording] Twilio call lookup failed:",
@@ -37326,143 +39552,24 @@ const handleVoicemailRecording: RequestHandler = async (req, res) => {
         );
       }
     }
+    const lineId = parseInt(String(req.query?.line || ""), 10);
 
-    if (!callerNumber) callerNumber = "Unknown";
-
-    const digits = callerNumber.replace(/\D/g, "");
-    const conversationId = digits
-      ? `conv_phone_${digits}`
-      : `conv_phone_unknown_${CallSid || RecordingSid || Date.now()}`;
-    const body = `🎙️ Voicemail from ${callerNumber}${
-      durationSec ? ` (${durationSec}s)` : ""
-    }`;
-    // Use a distinct external_id so it doesn't collide with the original
-    // inbound-call communication row that shares the same CallSid.
-    const externalId = RecordingSid
-      ? `vm_${RecordingSid}`
-      : `vm_${CallSid || Date.now()}`;
-
-    // Resolve the broker who owns the dialled Twilio number so we can set
-    // to_broker_id on the communications row. Without this, voicemail rows
-    // are unattributed and inbox attribution relies solely on inbox_number.
-    let voicemailToBrokerId: number | null = null;
-    let voicemailBankerEmail: string | null = null;
-    let voicemailBankerName: string | null = null;
-    if (calledNumber) {
-      try {
-        const [bkRows] = await pool.query<RowDataPacket[]>(
-          `SELECT id, email, first_name, last_name
-           FROM brokers
-           WHERE tenant_id = ? AND status = 'active' AND twilio_caller_id = ?
-           LIMIT 1`,
-          [MORTGAGE_TENANT_ID, calledNumber],
-        );
-        if (bkRows.length > 0) {
-          voicemailToBrokerId = bkRows[0].id as number;
-          voicemailBankerEmail = (bkRows[0].email as string | null) ?? null;
-          voicemailBankerName =
-            `${bkRows[0].first_name} ${bkRows[0].last_name}`.trim() || null;
-        }
-      } catch (e) {
-        console.warn(
-          "[handleVoicemailRecording] broker lookup failed:",
-          (e as any)?.message,
-        );
-      }
-    }
-
-    const [insertResult] = await pool.query<any>(
-      `INSERT INTO communications
-         (tenant_id, from_broker_id, to_user_id, to_broker_id, communication_type, direction,
-          body, status, external_id, conversation_id, recording_url,
-          recording_duration, is_voicemail, delivery_status, sent_at, created_at)
-       VALUES (?, NULL, NULL, ?, 'call', 'inbound', ?, 'sent', ?, ?, ?, ?, 1, 'sent', NOW(), NOW())`,
-      [
-        MORTGAGE_TENANT_ID,
-        voicemailToBrokerId,
-        body,
-        externalId,
-        conversationId,
-        mp3Url,
-        durationSec],
-    );
-
-    await upsertConversationThread({
-      tenantId: MORTGAGE_TENANT_ID,
-      commId: insertResult.insertId,
-      conversationId,
-      applicationId: null,
-      leadId: null,
-      fromUserId: null,
-      fromBrokerId: null,
-      toUserId: null,
-      toBrokerId: voicemailToBrokerId,
-      communicationType: "call",
-      direction: "inbound",
-      body,
-      inboxNumber: calledNumber,
-      recipientPhone: callerNumber,
-    }).catch((e) =>
-      console.error("[handleVoicemailRecording] thread upsert error:", e),
-    );
-
-    // Broadcast so all online brokers see the voicemail instantly.
-    await publishToAbly("voice:voicemail", "new", {
-      commId: insertResult.insertId,
-      conversationId,
+    await ingestVoicemailRecording({
+      recordingSid: RecordingSid,
+      recordingUrl: RecordingUrl,
+      durationSec: RecordingDuration ? parseInt(RecordingDuration, 10) : null,
+      callSid: parentCallSid,
       from: callerNumber,
       to: calledNumber,
-      durationSec,
-      callSid: CallSid,
-    }).catch(() => {});
-    await publishThreadUpdated(conversationId).catch(() => {});
-
-    // Send an immediate email notification to the banker so they're alerted
-    // even when auto-transcription is disabled (transcription email fires
-    // separately only when Twilio transcribes). This ensures the banker is
-    // ALWAYS notified on every voicemail.
-    if (voicemailBankerEmail && !voicemailBankerEmail.startsWith("noemail_")) {
-      try {
-        const [settingRows] = await pool.query<RowDataPacket[]>(
-          `SELECT value FROM settings
-           WHERE tenant_id = ? AND key_name = 'company_name' LIMIT 1`,
-          [MORTGAGE_TENANT_ID],
-        );
-        const companyName =
-          (settingRows[0]?.value as string | undefined) ||
-          "The Mortgage Professionals";
-        const html = buildVoicemailEmailHtml({
-          bankerName: voicemailBankerName || "Banker",
-          callerNumber,
-          durationSec,
-          transcriptionText: "", // transcript not yet available
-          recordingUrl: mp3Url,
-          receivedAt: new Date(),
-          companyName,
-        });
-        const durationDisplay = durationSec ? ` — ${durationSec}s` : "";
-        await sendEmailMessage(
-          voicemailBankerEmail,
-          `🎙️ New Voicemail from ${callerNumber}${durationDisplay}`,
-          html,
-          true,
-        ).catch((e) =>
-          console.error(
-            "[handleVoicemailRecording] immediate email failed:",
-            e,
-          ),
-        );
-      } catch (emailErr) {
-        console.error(
-          "[handleVoicemailRecording] email notification error:",
-          emailErr,
-        );
-      }
-    }
-
+      lineId: Number.isFinite(lineId) && lineId > 0 ? lineId : null,
+      afterHours: req.query?.ah === "1",
+      // lt=1 → the <Record> asked Twilio for a legacy transcript; alerts wait for it.
+      legacyTranscribe: req.query?.lt === "1",
+    });
     return res.sendStatus(204);
   } catch (err) {
     console.error("[handleVoicemailRecording] Error:", err);
+    // 500 → Twilio retries; the receipt + recording_sid checks keep it exactly-once.
     return res.sendStatus(500);
   }
 };
@@ -37481,156 +39588,43 @@ const handleVoicemailTranscription: RequestHandler = async (req, res) => {
         TranscriptionText?: string;
         TranscriptionStatus?: string;
       };
+    if (!RecordingSid) return res.sendStatus(204);
 
-    if (TranscriptionStatus !== "completed" || !RecordingSid) {
-      return res.sendStatus(204);
-    }
-
-    const externalId = `vm_${RecordingSid}`;
-    await pool.query(
-      `UPDATE communications
-       SET voicemail_transcription = ?
-       WHERE external_id = ? AND tenant_id = ? AND is_voicemail = 1`,
-      [TranscriptionText || null, externalId, MORTGAGE_TENANT_ID],
-    );
-
-    // Look up the conversation_id so the UI can patch in place.
     const [rows] = await pool.query<RowDataPacket[]>(
       `SELECT id, conversation_id FROM communications
-       WHERE external_id = ? AND tenant_id = ? AND is_voicemail = 1
+       WHERE tenant_id = ? AND is_voicemail = 1
+         AND (recording_sid = ? OR external_id = ?)
        LIMIT 1`,
-      [externalId, MORTGAGE_TENANT_ID],
+      [MORTGAGE_TENANT_ID, RecordingSid, `vm_${RecordingSid}`],
     );
-    if (rows.length > 0) {
-      await publishToAbly("voice:voicemail", "transcribed", {
-        commId: rows[0].id,
-        conversationId: rows[0].conversation_id,
-        transcription: TranscriptionText || "",
-      }).catch(() => {});
-
-      // ── Voicemail transcript email to assigned mortgage banker ──────────
-      // Only fires when the voicemail landed on a personal Twilio line
-      // (twilio_caller_id) assigned to a mortgage banker.
-      try {
-        const conversationId: string = rows[0].conversation_id;
-
-        // 1. Fetch conversation metadata: inbox number + caller + recording info
-        const [threadRows] = await pool.query<RowDataPacket[]>(
-          `SELECT ct.inbox_number, ct.client_phone,
-                  c.recording_url, c.recording_duration, c.created_at
-           FROM conversation_threads ct
-           JOIN communications c ON c.conversation_id = ct.conversation_id
-           WHERE ct.conversation_id = ?
-             AND c.external_id = ?
-           LIMIT 1`,
-          [conversationId, externalId],
-        );
-
-        if (threadRows.length > 0) {
-          const {
-            inbox_number,
-            client_phone,
-            recording_url,
-            recording_duration,
-            created_at,
-          } = threadRows[0] as {
-            inbox_number: string | null;
-            client_phone: string | null;
-            recording_url: string | null;
-            recording_duration: number | null;
-            created_at: Date;
-          };
-
-          if (inbox_number) {
-            // 2. Find the banker whose personal line received the call
-            const [bankerRows] = await pool.query<RowDataPacket[]>(
-              `SELECT email, first_name, last_name
-               FROM brokers
-               WHERE tenant_id = ?
-                 AND status = 'active'
-                 AND twilio_caller_id = ?
-                 AND email NOT LIKE 'noemail_%'
-               ORDER BY id ASC
-               LIMIT 1`,
-              [MORTGAGE_TENANT_ID, inbox_number],
-            );
-
-            if (bankerRows.length > 0) {
-              const banker = bankerRows[0] as {
-                email: string;
-                first_name: string;
-                last_name: string;
-              };
-              const bankerName =
-                `${banker.first_name} ${banker.last_name}`.trim();
-
-              // 3. Fetch company name from tenant settings (best-effort)
-              const [settingRows] = await pool.query<RowDataPacket[]>(
-                `SELECT value FROM settings
-                 WHERE tenant_id = ? AND key_name = 'company_name'
-                 LIMIT 1`,
-                [MORTGAGE_TENANT_ID],
-              );
-              const companyName =
-                (settingRows[0]?.value as string | undefined) ||
-                "The Mortgage Professionals";
-
-              const html = buildVoicemailEmailHtml({
-                bankerName,
-                callerNumber: client_phone || "Unknown",
-                durationSec: recording_duration,
-                transcriptionText: TranscriptionText || "",
-                recordingUrl: recording_url || "",
-                receivedAt:
-                  created_at instanceof Date
-                    ? created_at
-                    : new Date(created_at),
-                companyName,
-              });
-
-              const callerDisplay = client_phone || "Unknown";
-              const durationDisplay = recording_duration
-                ? ` — ${recording_duration}s`
-                : "";
-              const subject = `🎙️ New Voicemail from ${callerDisplay}${durationDisplay}`;
-
-              // Prefer personal-line banker id when available
-              const [bankerIdRows] = await pool.query<RowDataPacket[]>(
-                `SELECT id FROM brokers
-                 WHERE tenant_id = ? AND status = 'active' AND email = ?
-                 LIMIT 1`,
-                [MORTGAGE_TENANT_ID, banker.email],
-              );
-              const bankerId = bankerIdRows[0]?.id as number | undefined;
-              if (bankerId) {
-                await deliverBrokerEmailAlert({
-                  brokerId: bankerId,
-                  event: "voicemail",
-                  subject,
-                  html,
-                });
-              } else {
-                await sendEmailMessage(banker.email, subject, html, true).catch(
-                  (e) =>
-                    console.error(
-                      "[handleVoicemailTranscription] email send failed:",
-                      e,
-                    ),
-                );
-              }
-            }
-          }
-        }
-      } catch (emailErr) {
-        // Non-fatal — never block the 204 response to Twilio
-        console.error(
-          "[handleVoicemailTranscription] email notification error:",
-          emailErr,
-        );
-      }
-      // ────────────────────────────────────────────────────────────────────
+    const row = rows[0];
+    if (!row) {
+      // Transcript beat the recording callback — 500 makes Twilio retry later.
+      return res.sendStatus(500);
     }
-
+    const ok = TranscriptionStatus === "completed" && !!TranscriptionText;
+    await pool.query(
+      `UPDATE communications
+       SET voicemail_transcription = COALESCE(?, voicemail_transcription),
+           transcript_status = ?, transcript_language = IF(? IS NULL, transcript_language, 'en')
+       WHERE id = ? AND tenant_id = ?`,
+      [
+        ok ? TranscriptionText : null,
+        ok ? "completed" : "failed",
+        ok ? TranscriptionText : null,
+        row.id,
+        MORTGAGE_TENANT_ID,
+      ],
+    );
+    if (ok) {
+      await publishToAbly("voice:voicemail", "transcribed", {
+        commId: row.id,
+        conversationId: row.conversation_id,
+        transcription: TranscriptionText || "",
+      }).catch(() => undefined);
+    }
+    // One alert per voicemail, now with the transcript (or without, on failure).
+    await sendVoicemailAlerts(Number(row.id));
     return res.sendStatus(204);
   } catch (err) {
     console.error("[handleVoicemailTranscription] Error:", err);
@@ -37689,7 +39683,14 @@ const handleVoiceIncoming: RequestHandler = async (req, res) => {
       return res.send(rejectTwiml.toString());
     }
 
-    // ---------- determine which brokers should ring ----------
+    // ---------- phone lines (main/shared line, business hours, screened cells) ----------
+    const lineTwiml = await buildLineIncomingTwiml(req);
+    if (lineTwiml) {
+      console.log("[voice-incoming] line TwiML:", lineTwiml);
+      return res.send(lineTwiml);
+    }
+
+    // ---------- legacy routing (personal lines assigned via brokers.twilio_caller_id) ----------
 
     // 1) Check if this number is exclusively assigned to one broker.
     //    twilio_caller_id stores the E.164 number assigned to that broker.
@@ -37753,16 +39754,15 @@ const handleVoiceIncoming: RequestHandler = async (req, res) => {
     const twiml = new VoiceResponse();
     const statusCallbackUrl = `${getVoiceBaseUrl()}/api/voice/dial-status`;
     const dial = twiml.dial({
-      timeout: 10,
+      // 10s (~2 rings) sent callers to voicemail before anyone could pick up.
+      timeout: 25,
       // Twilio fires this URL on our server when any leg is answered — we use it
       // to broadcast the Ably call-answered event so all browsers dismiss instantly,
       // even when the answerer is a personal phone (not a browser).
       action: statusCallbackUrl,
       method: "POST",
-      record: "record-from-answer-dual",
-      recordingStatusCallback: `${getVoiceBaseUrl()}/api/voice/recording-status`,
-      recordingStatusCallbackMethod: "POST",
-      trim: "trim-silence",
+      answerOnBridge: true,
+      // Live calls are NOT recorded (two-party consent) — only voicemail is.
     } as any);
 
     // Ring all target brokers simultaneously — first to accept wins.
@@ -37789,12 +39789,11 @@ const handleVoiceIncoming: RequestHandler = async (req, res) => {
     // the caller to hear silence and the call to drop after a single ring.
     const twimlOut = twiml.toString();
     console.log("[voice-incoming] responding with TwiML:", twimlOut);
-    res.send(twimlOut);
 
-    // Fire-and-forget: log the incoming call attempt asynchronously.
+    // Log BEFORE responding: work after res.send() can be frozen on Vercel.
     const conversationId = `conv_phone_${callerNumber.replace(/\D/g, "")}`;
     const body = `📞 Incoming call from ${callerNumber}`;
-    pool
+    await pool
       .query<any>(
         `INSERT INTO communications
            (tenant_id, from_broker_id, to_user_id, communication_type, direction,
@@ -37839,15 +39838,12 @@ const handleVoiceIncoming: RequestHandler = async (req, res) => {
       .catch((logErr) =>
         console.error("[handleVoiceIncoming] Log error:", logErr),
       );
+    return res.send(twimlOut);
   } catch (err) {
     console.error("[handleVoiceIncoming] Error:", err);
-    // Still return valid TwiML so Twilio doesn't retry indefinitely
-    const VoiceResponse = twilio.twiml.VoiceResponse;
-    const twiml = new VoiceResponse();
-    twiml.say(
-      "We are unable to take your call right now. Please try again later.",
-    );
-    return res.send(twiml.toString());
+    // Never drop the caller: hand off to the DB-free fallback voicemail.
+    if (res.headersSent) return;
+    return handleVoiceFallback(req, res, () => undefined);
   }
 };
 
@@ -38011,10 +40007,15 @@ const handleAssignPhoneNumber: RequestHandler = async (req, res) => {
         [sid, callerIdE164, brokerId, MORTGAGE_TENANT_ID],
       );
       // A number only receives calls and texts once its webhooks point here.
+      const wh = expectedLineWebhooks();
       await twilioClient.incomingPhoneNumbers(sid).update({
-        voiceUrl: `${getVoiceBaseUrl()}/api/voice/incoming`,
+        voiceUrl: wh.voiceUrl,
         voiceMethod: "POST",
-        smsUrl: `${getVoiceBaseUrl()}/api/webhooks/inbound-sms`,
+        voiceFallbackUrl: wh.voiceFallbackUrl,
+        voiceFallbackMethod: "POST",
+        statusCallback: wh.statusCallback,
+        statusCallbackMethod: "POST",
+        smsUrl: wh.smsUrl,
         smsMethod: "POST",
       });
       return res.json({ success: true, sid, brokerId, callerIdE164 });
@@ -38061,14 +40062,25 @@ const handleConfigurePhoneNumber: RequestHandler = async (req, res) => {
       const assignedSids = new Set(
         assignedRows.map((r) => String(r.twilio_phone_sid)),
       );
+      const [lineRows] = await pool.query<RowDataPacket[]>(
+        `SELECT e164 FROM phone_lines WHERE tenant_id = ? AND removed_at IS NULL`,
+        [MORTGAGE_TENANT_ID],
+      );
+      const lineDigits = new Set(lineRows.map((r) => plPhoneLast10(r.e164 as string)));
       const numbers = (
-        await twilioClient.incomingPhoneNumbers.list({ limit: 50 })
-      ).filter((n) => assignedSids.has(n.sid));
+        await twilioClient.incomingPhoneNumbers.list({ limit: 200 })
+      ).filter(
+        (n) => assignedSids.has(n.sid) || lineDigits.has(plPhoneLast10(n.phoneNumber)),
+      );
       await Promise.all(
         numbers.map((n) =>
           twilioClient!.incomingPhoneNumbers(n.sid).update({
             voiceUrl: incomingUrl,
             voiceMethod: "POST",
+            voiceFallbackUrl: expectedLineWebhooks().voiceFallbackUrl,
+            voiceFallbackMethod: "POST",
+            statusCallback: expectedLineWebhooks().statusCallback,
+            statusCallbackMethod: "POST",
             smsUrl: smsIncomingUrl,
             smsMethod: "POST",
           }),
@@ -38085,6 +40097,10 @@ const handleConfigurePhoneNumber: RequestHandler = async (req, res) => {
     await twilioClient.incomingPhoneNumbers(sid).update({
       voiceUrl: incomingUrl,
       voiceMethod: "POST",
+      voiceFallbackUrl: expectedLineWebhooks().voiceFallbackUrl,
+      voiceFallbackMethod: "POST",
+      statusCallback: expectedLineWebhooks().statusCallback,
+      statusCallbackMethod: "POST",
       smsUrl: smsIncomingUrl,
       smsMethod: "POST",
     });
@@ -38171,6 +40187,46 @@ const handleVoiceLog: RequestHandler = async (req, res) => {
     const statusLabel = call_status ?? "completed";
     const body = `📞 Voice call — ${durationSec}s (${statusLabel})`;
 
+    // Inbound calls answered in the browser report the CHILD leg's CallSid.
+    // The parent call row already exists (logged by /api/voice/incoming), so
+    // update it instead of adding a duplicate "Voice call" row.
+    if ((direction ?? "outbound") === "inbound" && call_sid && twilioClient) {
+      try {
+        const child = await twilioClient.calls(call_sid).fetch();
+        const parentSid = child.parentCallSid;
+        if (parentSid) {
+          const [upd] = await pool.query<any>(
+            `UPDATE communications
+             SET answered_by_broker_id = ?, call_status = 'completed',
+                 body = ?, delivery_status = 'delivered'
+             WHERE tenant_id = ? AND external_id = ? AND communication_type = 'call'`,
+            [
+              brokerId,
+              `📞 Answered call — ${durationSec}s`,
+              MORTGAGE_TENANT_ID,
+              parentSid,
+            ],
+          );
+          if (Number(upd?.affectedRows || 0) > 0) {
+            await billingRecord("voice_minutes", Math.ceil(durationSec / 60), {
+              source: "voice_log",
+              refType: "inbound",
+              refId: null,
+              exempt: true,
+            });
+            return res.json({ success: true });
+          }
+        }
+      } catch (e) {
+        console.warn(
+          "[handleVoiceLog] parent call lookup failed:",
+          (e as any)?.message || e,
+        );
+      }
+    }
+    const loggedCallStatus =
+      durationSec > 0 || statusLabel === "completed" ? "completed" : "failed";
+
     const conversationId = resolvedClientId
       ? `conv_client_${resolvedClientId}`
       : `conv_phone_${normalizedPhone.replace(/\D/g, "")}`;
@@ -38178,8 +40234,9 @@ const handleVoiceLog: RequestHandler = async (req, res) => {
     const [commResult] = await pool.query<any>(
       `INSERT INTO communications
          (tenant_id, from_broker_id, to_user_id, communication_type, direction,
-          body, status, external_id, conversation_id, delivery_status, sent_at, created_at)
-       VALUES (?, ?, ?, 'call', ?, ?, 'sent', ?, ?, 'sent', NOW(), NOW())`,
+          body, status, external_id, conversation_id, delivery_status, call_status,
+          sent_at, created_at)
+       VALUES (?, ?, ?, 'call', ?, ?, 'sent', ?, ?, 'sent', ?, NOW(), NOW())`,
       [
         MORTGAGE_TENANT_ID,
         brokerId,
@@ -38187,7 +40244,8 @@ const handleVoiceLog: RequestHandler = async (req, res) => {
         direction ?? "outbound",
         body,
         call_sid ?? null,
-        conversationId],
+        conversationId,
+        loggedCallStatus],
     );
 
     await upsertConversationThread({
@@ -38301,17 +40359,16 @@ const handleGetRecording: RequestHandler = async (req, res) => {
         algorithms: ["HS256"],
       }) as any;
       if (decoded.userType !== "broker") throw new Error("not a broker");
+      if (await isJtiRevoked(decoded.jti)) throw new Error("revoked");
       brokerId = decoded.brokerId as number;
     } catch {
       return res.status(401).json({ success: false, error: "Invalid session" });
     }
 
-    // --- Fetch recording URL from DB ---
-    // Any authenticated broker in the tenant may stream any call recording.
-    // Tenant isolation + valid JWT is sufficient — brokers are colleagues who
-    // share access to all conversations within the same office.
+    // --- Fetch recording URL from DB (scoped: officers see their own lines/files) ---
     const [rows] = await pool.query<RowDataPacket[]>(
-      `SELECT c.recording_url FROM communications c
+      `SELECT c.recording_url, c.phone_line_id, c.to_broker_id, c.from_broker_id
+       FROM communications c
        WHERE c.external_id = ? AND c.communication_type = 'call' AND c.tenant_id = ?
        LIMIT 1`,
       [callSid, MORTGAGE_TENANT_ID],
@@ -38322,8 +40379,30 @@ const handleGetRecording: RequestHandler = async (req, res) => {
         .status(404)
         .json({ success: false, error: "Recording not found" });
     }
+    const [roleRows] = await pool.query<RowDataPacket[]>(
+      `SELECT role FROM brokers WHERE id = ? AND tenant_id = ? AND status = 'active' LIMIT 1`,
+      [brokerId, MORTGAGE_TENANT_ID],
+    );
+    if (!roleRows.length) {
+      return res.status(401).json({ success: false, error: "Invalid session" });
+    }
+    if (
+      !(await canAccessCallRow(brokerId!, String(roleRows[0].role), {
+        phone_line_id: rows[0].phone_line_id ?? null,
+        to_broker_id: rows[0].to_broker_id ?? null,
+        from_broker_id: rows[0].from_broker_id ?? null,
+      }))
+    ) {
+      return res.status(403).json({ success: false, error: "Access denied" });
+    }
 
     const recordingUrl: string = rows[0].recording_url;
+    // Twilio credentials go to api.twilio.com only — never to a stored URL elsewhere.
+    if (!isTwilioApiUrl(recordingUrl)) {
+      return res
+        .status(404)
+        .json({ success: false, error: "Recording not available" });
+    }
 
     // --- Proxy Twilio audio with Basic Auth ---
     const accountSid = process.env.TWILIO_ACCOUNT_SID;
@@ -38363,6 +40442,8 @@ const handleGetRecording: RequestHandler = async (req, res) => {
 
     res.setHeader("Content-Type", "audio/mpeg");
     res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Referrer-Policy", "no-referrer");
     if (isDownload) {
       res.setHeader(
         "Content-Disposition",
@@ -42707,6 +44788,10 @@ function createServer() {
 
   // SMS delivery status callback from Twilio — updates delivery_status on the communication record
   expressApp.post("/api/webhooks/sms-status", async (req, res) => {
+    if (!isValidTwilioRequest(req)) {
+      console.warn("⚠️  SMS status webhook rejected — invalid signature");
+      return res.sendStatus(403);
+    }
     try {
       const { MessageSid, MessageStatus, ErrorCode, ErrorMessage, To, From } =
         req.body;
@@ -43089,6 +45174,48 @@ function createServer() {
     requireAdmin,
     handleGetPhoneNumbers,
   );
+  // ── Phone lines (main line, ring group, hours, greetings) ──
+  expressApp.get("/api/voice/phone-lines", verifyBrokerSession, requireAdmin, handleListPhoneLines);
+  expressApp.put("/api/voice/phone-lines/:id", verifyBrokerSession, requireAdmin, handleUpdatePhoneLine);
+  expressApp.put(
+    "/api/voice/phone-lines/:id/members",
+    verifyBrokerSession,
+    requireAdmin,
+    handleUpdatePhoneLineMembers,
+  );
+  expressApp.post(
+    "/api/voice/phone-lines/:id/connect",
+    verifyBrokerSession,
+    requireAdmin,
+    handleConnectPhoneLine,
+  );
+  expressApp.post(
+    "/api/voice/phone-lines/:id/greeting",
+    verifyBrokerSession,
+    requireAdmin,
+    greetingUpload.single("file"),
+    handleUploadLineGreeting,
+  );
+  expressApp.delete(
+    "/api/voice/phone-lines/:id/greeting",
+    verifyBrokerSession,
+    requireAdmin,
+    handleDeleteLineGreeting,
+  );
+  expressApp.post("/api/voice/voicemails/:id/heard", verifyBrokerSession, handleMarkVoicemailHeard);
+  expressApp.post(
+    "/api/voice/voicemails/:id/retranscribe",
+    verifyBrokerSession,
+    requireAdmin,
+    handleRetranscribeVoicemail,
+  );
+  // Twilio → us (signature-validated, except the JSON Intelligence webhook,
+  // which is verified by re-reading the transcript from Twilio)
+  expressApp.post("/api/voice/fallback", twilioWebhookGuard, handleVoiceFallback);
+  expressApp.post("/api/voice/call-status", twilioWebhookGuard, handleCallStatusWebhook);
+  expressApp.post("/api/voice/voicemail-intel", handleVoicemailIntelWebhook);
+  expressApp.get("/api/cron/voice-sweep", handleVoiceSweepCron);
+  expressApp.post("/api/cron/voice-sweep", handleVoiceSweepCron);
   expressApp.post(
     "/api/voice/phone-numbers/:sid/configure",
     verifyBrokerSession,

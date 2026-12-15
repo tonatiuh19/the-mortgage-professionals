@@ -304,6 +304,8 @@ const GlobalVoiceManager: React.FC = () => {
     if (!sessionToken) return;
     let incomingChannel: AblyLib.RealtimeChannel | null = null;
     let voicemailChannel: AblyLib.RealtimeChannel | null = null;
+    let onNewVoicemail: ((msg: AblyLib.Message) => void) | null = null;
+    let onTranscribed: ((msg: AblyLib.Message) => void) | null = null;
 
     const connect = async () => {
       try {
@@ -334,7 +336,7 @@ const GlobalVoiceManager: React.FC = () => {
         });
 
         voicemailChannel = ablyClient.channels.get("voice:voicemail");
-        await voicemailChannel.subscribe("new", (msg) => {
+        onNewVoicemail = (msg) => {
           const data = (msg.data ?? {}) as {
             from?: string;
             conversationId?: string;
@@ -347,8 +349,9 @@ const GlobalVoiceManager: React.FC = () => {
               ? `From ${data.from}${data.durationSec ? ` · ${data.durationSec}s` : ""}`
               : "A new voicemail was just recorded.",
           });
-        });
-        await voicemailChannel.subscribe("transcribed", (msg) => {
+        };
+        await voicemailChannel.subscribe("new", onNewVoicemail);
+        onTranscribed = (msg) => {
           const data = (msg.data ?? {}) as { from?: string };
           toast({
             title: "Voicemail transcribed",
@@ -356,7 +359,8 @@ const GlobalVoiceManager: React.FC = () => {
               ? `Transcript ready for ${data.from}`
               : "A voicemail transcript is ready.",
           });
-        });
+        };
+        await voicemailChannel.subscribe("transcribed", onTranscribed);
       } catch {
         // Graceful degradation — the Twilio SDK cancel event is the fallback
       }
@@ -367,7 +371,10 @@ const GlobalVoiceManager: React.FC = () => {
     return () => {
       // Detach only our subscription — do NOT close the shared singleton
       incomingChannel?.unsubscribe("call-answered");
-      voicemailChannel?.unsubscribe();
+      // Remove only OUR listeners — the channel is shared with Conversations.
+      if (onNewVoicemail) voicemailChannel?.unsubscribe("new", onNewVoicemail);
+      if (onTranscribed)
+        voicemailChannel?.unsubscribe("transcribed", onTranscribed);
     };
   }, [sessionToken, toast]);
 

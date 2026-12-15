@@ -6,6 +6,11 @@ export type {
   PublicSmsConsentConfigResponse,
 } from "./sms-consent";
 import type { SmsConsentInput } from "./sms-consent";
+import type {
+  BusinessHoursWeek,
+  PhoneLineHoliday,
+  BusinessHoursState,
+} from "./phone-lines";
 export type {
   PublicProfileStatus,
   PublicProfileRequirement,
@@ -3738,3 +3743,163 @@ export interface ClientConflictInfo {
   broker_name: string | null;
   conflict_field: "email" | "phone";
 }
+
+// ── Phone lines (main line, ring group, business hours, voicemail) ──────────
+// Pure helpers live in shared/phone-lines.ts (business hours, greeting plan, …).
+
+
+export type PhoneLineGreetingMode = "tts" | "audio";
+export type PhoneLineGreetingKind = "regular" | "after_hours";
+
+export interface PhoneLineMember {
+  broker_id: number;
+  name: string;
+  role: string;
+  /** Softphone currently toggled Available in the CRM */
+  voice_available: boolean;
+  ring_browser: boolean;
+  ring_cell: boolean;
+  /** Member-level cell override (E.164); null = broker call-forwarding phone */
+  cell_phone: string | null;
+  /** The cell that will actually ring / receive SMS alerts */
+  resolved_cell: string | null;
+  notify_email: boolean;
+  notify_sms: boolean;
+}
+
+export interface PhoneLineTwilioHealth {
+  found: boolean;
+  sid?: string;
+  voice_url?: string | null;
+  voice_fallback_url?: string | null;
+  status_callback?: string | null;
+  sms_url?: string | null;
+  capabilities?: { voice: boolean; sms: boolean; mms: boolean };
+  checks?: { voice: boolean; fallback: boolean; status: boolean; sms: boolean };
+}
+
+export interface PhoneLine {
+  id: number;
+  e164: string;
+  twilio_sid: string | null;
+  friendly_name: string;
+  line_mode: "shared" | "personal";
+  owner_broker_id: number | null;
+  is_primary: boolean;
+  is_active: boolean;
+  ring_timeout_sec: number;
+  screen_cell_calls: boolean;
+  voicemail_enabled: boolean;
+  voicemail_max_seconds: number;
+  greeting_mode: PhoneLineGreetingMode;
+  greeting_text_en: string | null;
+  greeting_text_es: string | null;
+  greeting_audio_url: string | null;
+  after_hours_greeting_mode: PhoneLineGreetingMode;
+  after_hours_text_en: string | null;
+  after_hours_text_es: string | null;
+  after_hours_audio_url: string | null;
+  business_hours_enabled: boolean;
+  timezone: string;
+  business_hours: BusinessHoursWeek;
+  holidays: PhoneLineHoliday[];
+  webhooks_configured_at: string | null;
+  /** Server-evaluated open/closed state at request time */
+  hours_state: BusinessHoursState;
+}
+
+export interface PhoneLineWithDetails extends PhoneLine {
+  members: PhoneLineMember[];
+  twilio: PhoneLineTwilioHealth;
+}
+
+export interface PhoneLinesSetupStatus {
+  twilio_configured: boolean;
+  twilio_error: string | null;
+  /** TWILIO_API_KEY + TWILIO_API_SECRET present (required for browser calling) */
+  api_key_configured: boolean;
+  twiml_app_sid_pinned: boolean;
+  app_url_configured: boolean;
+  voicemail_transcription: "intelligence" | "legacy" | "off";
+  cron_secret_configured: boolean;
+}
+
+export interface ListPhoneLinesResponse {
+  success: boolean;
+  lines: PhoneLineWithDetails[];
+  brokers: Array<{
+    id: number;
+    name: string;
+    role: string;
+    call_forwarding_phone: string | null;
+  }>;
+  expected_webhooks: {
+    voiceUrl: string;
+    voiceFallbackUrl: string;
+    statusCallback: string;
+    smsUrl: string;
+  };
+  setup: PhoneLinesSetupStatus;
+  error?: string;
+}
+
+export interface UpdatePhoneLineRequest {
+  friendly_name?: string;
+  ring_timeout_sec?: number;
+  screen_cell_calls?: boolean;
+  voicemail_enabled?: boolean;
+  voicemail_max_seconds?: number;
+  greeting_mode?: PhoneLineGreetingMode;
+  greeting_text_en?: string | null;
+  greeting_text_es?: string | null;
+  after_hours_greeting_mode?: PhoneLineGreetingMode;
+  after_hours_text_en?: string | null;
+  after_hours_text_es?: string | null;
+  business_hours_enabled?: boolean;
+  timezone?: string;
+  business_hours?: BusinessHoursWeek;
+  holidays?: PhoneLineHoliday[];
+}
+
+export interface PhoneLineResponse {
+  success: boolean;
+  line: PhoneLine | null;
+  url?: string;
+  error?: string;
+}
+
+export interface UpdatePhoneLineMembersRequest {
+  members: Array<{
+    broker_id: number;
+    ring_browser: boolean;
+    ring_cell: boolean;
+    cell_phone: string | null;
+    notify_email: boolean;
+    notify_sms: boolean;
+  }>;
+}
+
+export interface ConnectPhoneLineResponse {
+  success: boolean;
+  sid?: string;
+  webhooks?: ListPhoneLinesResponse["expected_webhooks"];
+  error?: string;
+  /** 409: the number currently points at another app */
+  current?: { voice_url: string | null; voice_application_sid: string | null };
+}
+
+export type CallStatus =
+  | "ringing"
+  | "answered"
+  | "completed"
+  | "missed"
+  | "voicemail"
+  | "after_hours"
+  | "blocked"
+  | "failed";
+
+export type VoicemailTranscriptStatus =
+  | "pending"
+  | "completed"
+  | "failed"
+  | "unavailable";

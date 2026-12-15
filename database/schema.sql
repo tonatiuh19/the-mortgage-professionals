@@ -401,7 +401,17 @@ CREATE TABLE `communications` (
   `mailbox_id` int DEFAULT NULL,
   `source_execution_id` int DEFAULT NULL COMMENT 'reminder_flow_executions.id that produced this message (NULL = manual send)',
   `is_voicemail` tinyint(1) NOT NULL DEFAULT '0' COMMENT '1 = this call communication is an unanswered-call voicemail',
-  `voicemail_transcription` text COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'Twilio-generated transcript of the voicemail recording'
+  `voicemail_transcription` text COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'Twilio-generated transcript of the voicemail recording',
+  `phone_line_id` int DEFAULT NULL COMMENT 'phone_lines.id the call arrived on / left from',
+  `call_status` varchar(20) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'ringing|answered|completed|missed|voicemail|after_hours|blocked|failed',
+  `answered_by_broker_id` int DEFAULT NULL,
+  `recording_sid` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `transcript_status` varchar(20) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'pending|completed|failed|unavailable',
+  `transcript_language` varchar(8) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `transcript_meta` json DEFAULT NULL COMMENT 'Voice Intelligence transcript SIDs per language',
+  `voicemail_notified_at` datetime DEFAULT NULL COMMENT 'Email/SMS alert claimed (exactly-once)',
+  `voicemail_heard_at` datetime DEFAULT NULL,
+  `voicemail_heard_by` int DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 --
@@ -3043,3 +3053,68 @@ CREATE TABLE IF NOT EXISTS `broker_calculator_saves` (
   CONSTRAINT `fk_bcs_client` FOREIGN KEY (`client_id`) REFERENCES `clients` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_bcs_loan` FOREIGN KEY (`loan_application_id`) REFERENCES `loan_applications` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ── Phone lines + voicemail pipeline (migration 20261214_120000_phone_lines_voicemail) ──
+CREATE TABLE IF NOT EXISTS `phone_lines` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `tenant_id` int NOT NULL,
+  `e164` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT 'Twilio number in E.164 (+15625488560)',
+  `twilio_sid` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'Twilio IncomingPhoneNumber SID (PN...)',
+  `friendly_name` varchar(120) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'Main line',
+  `line_mode` enum('shared','personal') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'shared',
+  `owner_broker_id` int DEFAULT NULL COMMENT 'personal lines only',
+  `is_primary` tinyint(1) NOT NULL DEFAULT '0' COMMENT '1 = company main line (default outbound caller ID, fallback for unknown numbers)',
+  `is_active` tinyint(1) NOT NULL DEFAULT '1',
+  `ring_timeout_sec` int NOT NULL DEFAULT '25' COMMENT 'Seconds to ring members before voicemail (10-60)',
+  `screen_cell_calls` tinyint(1) NOT NULL DEFAULT '1' COMMENT '1 = cell legs must press 1 so carrier voicemail cannot answer',
+  `voicemail_enabled` tinyint(1) NOT NULL DEFAULT '1',
+  `voicemail_max_seconds` int NOT NULL DEFAULT '180' COMMENT 'Max voicemail length (30-600)',
+  `greeting_mode` enum('tts','audio') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'tts',
+  `greeting_text_en` text COLLATE utf8mb4_unicode_ci,
+  `greeting_text_es` text COLLATE utf8mb4_unicode_ci,
+  `greeting_audio_url` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `after_hours_greeting_mode` enum('tts','audio') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'tts',
+  `after_hours_text_en` text COLLATE utf8mb4_unicode_ci,
+  `after_hours_text_es` text COLLATE utf8mb4_unicode_ci,
+  `after_hours_audio_url` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `business_hours_enabled` tinyint(1) NOT NULL DEFAULT '0',
+  `timezone` varchar(64) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'America/Los_Angeles',
+  `business_hours_json` json DEFAULT NULL COMMENT '{"mon":[{"open":"09:00","close":"18:00"}],...}',
+  `holidays_json` json DEFAULT NULL COMMENT '[{"date":"2026-12-25","label":"Christmas"}]',
+  `webhooks_configured_at` datetime DEFAULT NULL COMMENT 'Last time voice/sms/fallback/status URLs were pushed to Twilio',
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  `removed_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_phone_lines_tenant_e164` (`tenant_id`, `e164`),
+  KEY `idx_phone_lines_tenant_active` (`tenant_id`, `is_active`),
+  KEY `idx_phone_lines_owner` (`owner_broker_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `phone_line_members` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `tenant_id` int NOT NULL,
+  `line_id` int NOT NULL,
+  `broker_id` int NOT NULL,
+  `ring_browser` tinyint(1) NOT NULL DEFAULT '1' COMMENT 'Ring the CRM softphone when the member is Available',
+  `ring_cell` tinyint(1) NOT NULL DEFAULT '0' COMMENT 'Also ring the member cell (screened)',
+  `cell_phone` varchar(20) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'E.164; NULL = brokers.call_forwarding_phone',
+  `notify_email` tinyint(1) NOT NULL DEFAULT '1' COMMENT 'Email on new voicemail (still honors broker notification prefs)',
+  `notify_sms` tinyint(1) NOT NULL DEFAULT '0' COMMENT 'SMS the member cell on new voicemail',
+  `sort_order` int NOT NULL DEFAULT '0',
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_phone_line_members` (`line_id`, `broker_id`),
+  KEY `idx_phone_line_members_broker` (`tenant_id`, `broker_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `voice_webhook_receipts` (
+  `event_key` varchar(160) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT 'e.g. vm_rec:RE..., vm_notify:123',
+  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`event_key`),
+  KEY `idx_voice_webhook_receipts_created` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- communications indexes added by 20261214_120000
+-- idx_comm_tenant_external (tenant_id, external_id), idx_comm_recording_sid (recording_sid),
+-- idx_comm_transcript_pending (tenant_id, transcript_status, created_at)
