@@ -1171,19 +1171,42 @@ paths:
       responses:
         '200':
           description: Successful response
+  /voice/recording/{callSid}/link:
+    get:
+      tags: [voice]
+      summary: Short-lived URL for a call/voicemail recording
+      description: |
+        Returns a URL carrying a 15-minute token scoped to this single recording (`mt`),
+        so the CRM session token never appears in <audio> src, logs or history.
+        Same access rules as the recording itself.
+      security:
+        - BrokerAuth: []
+      parameters:
+        - { name: callSid, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: "{ success, url, download_url, expires_at }"
+        '403': { description: Not allowed to access this call }
+        '404': { description: Recording not found }
   /voice/recording/{callSid}:
     get:
       tags: [voice]
-      summary: GET /voice/recording/{callSid}
+      summary: Stream / download a call recording (proxied from Twilio)
+      description: |
+        Auth: `Authorization: Bearer`, or `?mt=` (scoped token from /link — preferred),
+        or legacy `?token=` (session token). Supports Range. Twilio auth/availability
+        failures return 502 (never 401, which the CRM treats as session expiry).
       parameters:
-        - name: callSid
-          in: path
-          required: true
-          schema:
-            type: string
+        - { name: callSid, in: path, required: true, schema: { type: string } }
+        - { name: mt, in: query, required: false, schema: { type: string } }
+        - { name: download, in: query, required: false, schema: { type: string, enum: ["1"] } }
       responses:
-        '200':
-          description: Successful response
+        '200': { description: Audio (audio/mpeg) }
+        '206': { description: Partial content }
+        '401': { description: Missing/invalid token }
+        '403': { description: Access denied }
+        '404': { description: Recording not found }
+        '502': { description: Upstream (Twilio) error }
   /webhooks/sms-status:
     post:
       tags: [webhooks]
@@ -4738,6 +4761,11 @@ paths:
     post:
       tags: [Conversations]
       summary: Send an outbound message
+      description: |
+        Thread side effects (preview, last_message_at, auto-claim of shared-inbox threads,
+        reopening a closed thread) are applied only after the provider accepts the message;
+        a failed send records a failed communication and returns 400 without touching the
+        thread. Non-admins get 403 when posting into an existing thread they can't see.
       security:
         - BrokerAuth: []
       requestBody:
@@ -4779,6 +4807,11 @@ paths:
     put:
       tags: [Conversations]
       summary: Update conversation metadata (mark read, snooze, etc.)
+      description: |
+        Non-admins may only update threads visible to them in the list
+        (assigned, unassigned unknown-caller, or owned client) — otherwise 404.
+        DELETE (permanent) is limited to admins and the assigned broker; shared-inbox
+        threads can be closed but not deleted by non-admins.
       security:
         - BrokerAuth: []
       parameters:
@@ -4824,6 +4857,10 @@ paths:
     get:
       tags: [Conversations]
       summary: Get conversation statistics
+      description: |
+        Scoped like the thread list (admins: whole tenant; others: visible threads; email
+        threads excluded). `response_time_avg` = average minutes from an inbound SMS to the
+        next outbound reply (last 30 days, replies within 7 days).
       security:
         - BrokerAuth: []
       responses:

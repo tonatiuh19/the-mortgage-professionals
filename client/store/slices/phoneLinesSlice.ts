@@ -177,6 +177,50 @@ export const retranscribeVoicemail = createAsyncThunk<
   },
 );
 
+export interface RecordingLink {
+  url: string;
+  download_url: string;
+  expires_at: string;
+}
+
+/**
+ * Short-lived, recording-scoped URL for <audio>/download (the session token
+ * never goes into a URL). Cached per CallSid until ~1 minute before expiry.
+ */
+export const fetchRecordingLink = createAsyncThunk<
+  { callSid: string; link: RecordingLink },
+  string,
+  { rejectValue: string }
+>(
+  "phoneLines/recordingLink",
+  async (callSid, { getState, rejectWithValue }) => {
+    try {
+      const { data } = await axios.get<RecordingLink & { success: boolean }>(
+        `/api/voice/recording/${encodeURIComponent(callSid)}/link`,
+        { headers: auth(getState) },
+      );
+      return {
+        callSid,
+        link: {
+          url: data.url,
+          download_url: data.download_url,
+          expires_at: data.expires_at,
+        },
+      };
+    } catch (error) {
+      return rejectWithValue(errMsg(error, "Recording unavailable"));
+    }
+  },
+  {
+    condition: (callSid, { getState }) => {
+      const st = (getState() as RootState).phoneLines;
+      if (st.recordingLinkLoading[callSid]) return false;
+      const cached = st.recordingLinks[callSid];
+      return !cached || new Date(cached.expires_at).getTime() - Date.now() < 60_000;
+    },
+  },
+);
+
 // ── Slice ────────────────────────────────────────────────────────────────────
 
 interface PhoneLinesState {
@@ -189,6 +233,9 @@ interface PhoneLinesState {
   error: string | null;
   /** Voicemails marked heard in this session (optimistic UI) */
   heardIds: number[];
+  recordingLinks: Record<string, RecordingLink>;
+  recordingLinkLoading: Record<string, boolean>;
+  recordingLinkErrors: Record<string, string>;
 }
 
 const initialState: PhoneLinesState = {
@@ -200,6 +247,9 @@ const initialState: PhoneLinesState = {
   saving: false,
   error: null,
   heardIds: [],
+  recordingLinks: {},
+  recordingLinkLoading: {},
+  recordingLinkErrors: {},
 };
 
 /** Merge a returned line (settings only) into the detailed list. */
@@ -253,6 +303,23 @@ const phoneLinesSlice = createSlice({
       })
       .addCase(markVoicemailHeard.pending, (s, a) => {
         if (!s.heardIds.includes(a.meta.arg)) s.heardIds.push(a.meta.arg);
+      })
+      // Roll back the optimistic "heard" so the New badge comes back.
+      .addCase(markVoicemailHeard.rejected, (s, a) => {
+        s.heardIds = s.heardIds.filter((id) => id !== a.meta.arg);
+      })
+      .addCase(fetchRecordingLink.pending, (s, a) => {
+        s.recordingLinkLoading[a.meta.arg] = true;
+        delete s.recordingLinkErrors[a.meta.arg];
+      })
+      .addCase(fetchRecordingLink.fulfilled, (s, a) => {
+        delete s.recordingLinkLoading[a.payload.callSid];
+        s.recordingLinks[a.payload.callSid] = a.payload.link;
+      })
+      .addCase(fetchRecordingLink.rejected, (s, a) => {
+        delete s.recordingLinkLoading[a.meta.arg];
+        if (a.meta.condition) return;
+        s.recordingLinkErrors[a.meta.arg] = a.payload || "Recording unavailable";
       });
   },
 });

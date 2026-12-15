@@ -5,7 +5,7 @@
  *  • VoicemailTranscript — transcript / pending / failed (with admin retry)
  *  • CallStatusChip     — Missed / After hours / Answered … for non-recorded calls
  */
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Voicemail,
   Loader2,
@@ -16,10 +16,15 @@ import {
   Moon,
   PhoneOff,
   Ban,
+  Download,
+  AlertCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
-import { retranscribeVoicemail } from "@/store/slices/phoneLinesSlice";
+import {
+  retranscribeVoicemail,
+  fetchRecordingLink,
+} from "@/store/slices/phoneLinesSlice";
 import { CALL_STATUS_LABELS } from "@shared/phone-lines";
 import { logger } from "@/lib/logger";
 
@@ -187,5 +192,93 @@ export function CallStatusChip({
       <Icon className="h-3 w-3" />
       {CALL_STATUS_LABELS[status] ?? status}
     </span>
+  );
+}
+
+
+/**
+ * Call/voicemail audio player + download. Fetches a short-lived,
+ * recording-scoped URL (the CRM session token never goes into a URL) and
+ * refreshes it automatically if it expires mid-session.
+ */
+export function RecordingPlayer({
+  callSid,
+  isVoicemail,
+  onDark,
+  onPlay,
+}: {
+  callSid: string;
+  isVoicemail: boolean;
+  onDark?: boolean;
+  onPlay?: () => void;
+}) {
+  const dispatch = useAppDispatch();
+  const link = useAppSelector((s) => s.phoneLines.recordingLinks[callSid]);
+  const error = useAppSelector((s) => s.phoneLines.recordingLinkErrors[callSid]);
+  const [retried, setRetried] = useState(false);
+
+  useEffect(() => {
+    dispatch(fetchRecordingLink(callSid));
+  }, [callSid, dispatch]);
+
+  if (error) {
+    return (
+      <div
+        className={cn(
+          "flex items-center gap-2 text-xs",
+          onDark ? "text-white/80" : "text-muted-foreground",
+        )}
+      >
+        <AlertCircle className="h-3.5 w-3.5" />
+        <span>{error}</span>
+        <button
+          type="button"
+          className="underline underline-offset-2"
+          onClick={() => dispatch(fetchRecordingLink(callSid))}
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+  if (!link) {
+    return (
+      <div className="h-8 w-full rounded bg-muted/50 animate-pulse" aria-label="Loading recording" />
+    );
+  }
+  const label = isVoicemail ? "voicemail" : "recording";
+  return (
+    <>
+      <audio
+        controls
+        preload="metadata"
+        className="w-full h-8 rounded"
+        style={{ colorScheme: onDark ? "dark" : "light" }}
+        src={link.url}
+        onPlay={onPlay}
+        onError={() => {
+          // Link likely expired (tab left open > 15 min) — mint a new one once.
+          if (retried) {
+            logger.warn("[RecordingPlayer] audio failed after refresh", callSid);
+            return;
+          }
+          setRetried(true);
+          dispatch(fetchRecordingLink(callSid));
+        }}
+      />
+      <a
+        href={link.download_url}
+        download={`${isVoicemail ? "voicemail" : "call"}-${callSid}.mp3`}
+        className={cn(
+          "flex items-center gap-1.5 text-xs rounded-lg px-2.5 py-1.5 font-medium transition-colors",
+          onDark
+            ? "bg-white/10 text-white/80 hover:bg-white/20"
+            : "bg-muted-foreground/10 text-muted-foreground hover:bg-muted-foreground/20",
+        )}
+      >
+        <Download className="h-3.5 w-3.5" />
+        Download {label}
+      </a>
+    </>
   );
 }

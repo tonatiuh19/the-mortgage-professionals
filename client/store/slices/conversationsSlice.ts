@@ -28,6 +28,7 @@ interface ConversationsState {
   threads: ConversationThread[];
   /** requestId of the newest fetchConversationThreads — older responses are dropped. */
   latestThreadsRequestId: string | null;
+  isLoadingMoreThreads: boolean;
   currentThread: ConversationThread | null;
   messages: Communication[];
   templates: ConversationTemplate[];
@@ -141,7 +142,58 @@ const initialState: ConversationsState = {
   error: null,
   isDeletingMessageId: null,
   latestThreadsRequestId: null,
+  isLoadingMoreThreads: false,
 };
+
+/**
+ * Upsert a thread into the list respecting the active status filter and
+ * newest-first ordering. Missing threads are only inserted when no search is
+ * active (we can't evaluate the search server-side match here).
+ */
+function upsertThreadInList(
+  state: ConversationsState,
+  conversationId: string,
+  patch: Partial<ConversationThread>,
+  opts: { insertIfMissing: boolean },
+) {
+  const wanted = state.threadsFilters.status === "closed" ? "closed" : "active";
+  const idx = state.threads.findIndex((t) => t.conversation_id === conversationId);
+  if (idx < 0) {
+    const full = patch as ConversationThread;
+    if (
+      opts.insertIfMissing &&
+      !state.threadsFilters.search &&
+      full.conversation_id &&
+      (full.status ?? "active") === wanted &&
+      (!state.threadsFilters.priority ||
+        full.priority === state.threadsFilters.priority)
+    ) {
+      state.threads.unshift(full);
+      state.threadsPagination.total += 1;
+    }
+    return;
+  }
+  const prev = state.threads[idx];
+  const updated = {
+    ...prev,
+    ...patch,
+    // Never overwrite an already-resolved name with null from a partial patch.
+    client_name: prev.client_name || patch.client_name || null,
+  } as ConversationThread;
+  const newer =
+    !!updated.last_message_at &&
+    new Date(updated.last_message_at).getTime() >
+      new Date(prev.last_message_at || 0).getTime();
+  if (updated.status && updated.status !== wanted) {
+    state.threads.splice(idx, 1);
+    state.threadsPagination.total = Math.max(0, state.threadsPagination.total - 1);
+  } else if (newer || (patch.status === "active" && prev.status !== "active")) {
+    state.threads.splice(idx, 1);
+    state.threads.unshift(updated);
+  } else {
+    state.threads[idx] = updated;
+  }
+}
 
 // Async thunks
 export const fetchConversationThreads = createAsyncThunk(
@@ -199,6 +251,62 @@ export const fetchConversationThreadById = createAsyncThunk(
           "Failed to open conversation",
       );
     }
+  },
+);
+
+/**
+ * Realtime events are PII-free (just an id). Re-fetch the thread through the
+ * access-checked API; null means it's gone or no longer visible to me.
+ */
+export const refreshThreadFromRealtime = createAsyncThunk(
+  "conversations/refreshThreadFromRealtime",
+  async (conversationId: string, { getState }) => {
+    const { sessionToken } = (getState() as RootState).brokerAuth;
+    const { data } = await axios.get<GetConversationThreadsResponse>(
+      "/api/conversations/threads",
+      {
+        headers: { Authorization: `Bearer ${sessionToken}` },
+        params: { conversation_id: conversationId, limit: 1 },
+      },
+    );
+    return { conversationId, thread: data.threads?.[0] ?? null };
+  },
+);
+
+/** Append the next page of threads (infinite scroll) using the active filters. */
+export const fetchMoreConversationThreads = createAsyncThunk(
+  "conversations/fetchMoreThreads",
+  async (_: void, { getState, rejectWithValue }) => {
+    const state = getState() as RootState;
+    const { sessionToken } = state.brokerAuth;
+    const { threadsFilters, threadsPagination } = state.conversations;
+    try {
+      const { data } = await axios.get<GetConversationThreadsResponse>(
+        "/api/conversations/threads",
+        {
+          headers: { Authorization: `Bearer ${sessionToken}` },
+          params: { ...threadsFilters, page: threadsPagination.page + 1 },
+        },
+      );
+      return data;
+    } catch (error: any) {
+      return rejectWithValue(
+        error.response?.data?.error ||
+          error.response?.data?.message ||
+          "Failed to load more conversations",
+      );
+    }
+  },
+  {
+    condition: (_, { getState }) => {
+      const { conversations } = getState() as RootState;
+      return (
+        !conversations.isLoadingMoreThreads &&
+        !conversations.isLoadingThreads &&
+        conversations.threadsPagination.page <
+          conversations.threadsPagination.totalPages
+      );
+    },
   },
 );
 
@@ -768,30 +876,7 @@ const conversationsSlice = createSlice({
       action: { payload: { conversationId: string; thread: any } },
     ) => {
       const { conversationId, thread } = action.payload;
-      const idx = state.threads.findIndex(
-        (t) => t.conversation_id === conversationId,
-      );
-      if (idx >= 0) {
-        // Preserve already-resolved client_name in the thread list — never
-        // overwrite with null from a partial Ably push (e.g. { status: 'active' }).
-        const updated = {
-          ...state.threads[idx],
-          ...thread,
-          client_name:
-            state.threads[idx].client_name || thread.client_name || null,
-        };
-        // If a closed thread was just reopened, bubble it to the top so
-        // brokers see it immediately without scrolling.
-        if (
-          thread.status === "active" &&
-          state.threads[idx].status !== "active"
-        ) {
-          state.threads.splice(idx, 1);
-          state.threads.unshift(updated);
-        } else {
-          state.threads[idx] = updated;
-        }
-      }
+      upsertThreadInList(state, conversationId, thread, { insertIfMissing: false });
       if (state.currentThread?.conversation_id === conversationId) {
         // Preserve already-resolved client_name — never overwrite with null
         // from a raw Ably push that hasn't done the broker JOIN.
@@ -848,6 +933,44 @@ const conversationsSlice = createSlice({
         state.error = action.payload as string;
       });
 
+    builder
+      .addCase(fetchMoreConversationThreads.pending, (state) => {
+        state.isLoadingMoreThreads = true;
+      })
+      .addCase(fetchMoreConversationThreads.fulfilled, (state, action) => {
+        state.isLoadingMoreThreads = false;
+        // A fresh page-1 fetch (search/filter change) started meanwhile — the
+        // appended page belongs to the old query, drop it.
+        if (state.isLoadingThreads) return;
+        const seen = new Set(state.threads.map((t) => t.conversation_id));
+        for (const t of action.payload.threads) {
+          if (!seen.has(t.conversation_id)) state.threads.push(t);
+        }
+        state.threadsPagination = action.payload.pagination;
+      })
+      .addCase(fetchMoreConversationThreads.rejected, (state, action) => {
+        state.isLoadingMoreThreads = false;
+        state.error = (action.payload as string) || "Failed to load more conversations";
+      });
+
+    builder.addCase(refreshThreadFromRealtime.fulfilled, (state, action) => {
+      const { conversationId, thread } = action.payload;
+      if (!thread) {
+        // Deleted, or no longer visible to me (e.g. claimed by another broker).
+        const i = state.threads.findIndex((t) => t.conversation_id === conversationId);
+        if (i >= 0) state.threads.splice(i, 1);
+        return;
+      }
+      upsertThreadInList(state, conversationId, thread, { insertIfMissing: true });
+      if (state.currentThread?.conversation_id === conversationId) {
+        state.currentThread = {
+          ...state.currentThread,
+          ...thread,
+          client_name: state.currentThread.client_name || thread.client_name,
+        };
+      }
+    });
+
     builder.addCase(fetchConversationThreadById.fulfilled, (state, action) => {
       const t = action.payload;
       if (!t) return;
@@ -863,8 +986,6 @@ const conversationsSlice = createSlice({
         state.error = null;
       })
       .addCase(fetchConversationMessages.fulfilled, (state, action) => {
-        state.isLoadingMessages = false;
-
         // ── Stale-fetch guard ────────────────────────────────────────────────
         // If the user switched threads while this request was in-flight, the
         // response belongs to a different conversation. Discard it so we never
@@ -877,8 +998,11 @@ const conversationsSlice = createSlice({
           requestedConvId &&
           state.currentThread.conversation_id !== requestedConvId
         ) {
+          // Stale: the current thread's own request is still in flight, so
+          // leave isLoadingMessages as-is.
           return;
         }
+        state.isLoadingMessages = false;
 
         // The API returns messages DESC (newest first) so the newest message
         // is always in the first page regardless of total count. Reverse to

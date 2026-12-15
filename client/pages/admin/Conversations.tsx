@@ -72,11 +72,13 @@ import { uploadMMSMedia } from "@/lib/cdn-upload";
 import { logger } from "@/lib/logger";
 import { MetaHelmet } from "@/components/MetaHelmet";
 import ClientDetailPanel from "@/components/ClientDetailPanel";
+import { LoadMoreSentinel } from "@/components/common/LoadMoreSentinel";
 import BrokerDetailPanel from "@/components/BrokerDetailPanel";
 import SaveAsTemplateDialog from "@/components/SaveAsTemplateDialog";
 import PhoneNumbersPanel from "@/components/PhoneNumbersPanel";
 import {
   VoicemailBadge,
+  RecordingPlayer,
   VoicemailTranscript,
   CallStatusChip,
 } from "@/components/voice/VoicemailParts";
@@ -163,10 +165,11 @@ import {
   sendMessage,
   deleteMessage,
   fetchConversationTemplates,
-  fetchConversationStats,
   fetchCallHistory,
   setCurrentThread,
   fetchConversationThreadById,
+  refreshThreadFromRealtime,
+  fetchMoreConversationThreads,
   clearCurrentThread,
   setThreadsFilters,
   markConversationAsRead,
@@ -217,6 +220,8 @@ const Conversations = () => {
     templates,
     stats,
     isLoadingThreads,
+    isLoadingMoreThreads,
+    threadsPagination,
     isLoadingMessages,
     isSendingMessage,
     threadsFilters,
@@ -522,7 +527,7 @@ const Conversations = () => {
   useEffect(() => {
     dispatch(fetchConversationThreads(threadsFilters));
     dispatch(fetchConversationTemplates(undefined));
-    dispatch(fetchConversationStats());
+    // Stats aren't rendered on this page — don't spend 6 queries per visit.
     dispatch(fetchBrokers());
   }, [dispatch]);
 
@@ -533,129 +538,120 @@ const Conversations = () => {
     }
   }, [channelFilter, dispatch]);
 
-  // Real-time updates via Ably
+  // Real-time updates via Ably.
+  // Shared-channel events are PII-free ({ conversationId, … }); details are
+  // re-fetched through the access-checked REST API (refreshThreadFromRealtime),
+  // so a broker never receives data for threads they can't see.
+  // Subscribes once per session token (filters are read from refs) and removes
+  // only its own listeners — the Ably client is shared with other pages.
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
   useEffect(() => {
+    let cancelled = false;
     let allChannel: AblyRealtimeChannel | null = null;
     let voicemailChannel: AblyRealtimeChannel | null = null;
+    const isVisibleToMe = (conversationId?: string | null) =>
+      !!conversationId &&
+      (currentThreadRef.current?.conversation_id === conversationId ||
+        threadsRef.current.some((t) => t.conversation_id === conversationId));
+
+    const onThreadUpdated = (msg: AblyMessage) => {
+      const { conversationId, thread } = (msg.data ?? {}) as {
+        conversationId?: string;
+        thread?: { status?: string } | null;
+      };
+      if (!conversationId) return;
+      // Closed elsewhere while I'm viewing the active inbox: drop it now.
+      if (thread?.status) {
+        dispatch(
+          threadUpdatedRealtime({
+            conversationId,
+            thread: { status: thread.status },
+          }),
+        );
+      }
+      dispatch(refreshThreadFromRealtime(conversationId));
+    };
+    const onThreadRead = (msg: AblyMessage) => {
+      const { conversationId } = (msg.data ?? {}) as { conversationId?: string };
+      if (conversationId) dispatch(threadReadRealtime(conversationId));
+    };
+    // Claimed by someone: re-check visibility (admins keep it, others lose it).
+    const onThreadClaimed = (msg: AblyMessage) => {
+      const { conversationId } = (msg.data ?? {}) as { conversationId?: string };
+      if (conversationId) dispatch(refreshThreadFromRealtime(conversationId));
+    };
+    const onThreadDeleted = (msg: AblyMessage) => {
+      const { conversationId } = (msg.data ?? {}) as { conversationId?: string };
+      if (conversationId) dispatch(removeThread(conversationId));
+    };
+    const onSmsFailed = (msg: AblyMessage) => {
+      const data = (msg.data ?? {}) as {
+        conversationId?: string | null;
+        errorMessage?: string | null;
+        errorCode?: string | number | null;
+      };
+      // Only tell brokers about failures in threads they can actually see.
+      if (!isVisibleToMe(data.conversationId)) return;
+      toastRef.current({
+        title: "SMS delivery failed",
+        description:
+          data.errorMessage ||
+          (data.errorCode
+            ? `Twilio error ${data.errorCode}`
+            : "A message could not be delivered."),
+        variant: "destructive",
+      });
+      if (currentThreadRef.current?.conversation_id === data.conversationId) {
+        dispatch(
+          fetchConversationMessages({ conversationId: data.conversationId! }),
+        );
+      }
+    };
+    // Voicemail landed / got its transcript / was heard → refresh the open thread.
+    const refreshIfOpen = (msg: AblyMessage) => {
+      const { conversationId } = (msg.data ?? {}) as { conversationId?: string };
+      if (
+        conversationId &&
+        currentThreadRef.current?.conversation_id === conversationId
+      ) {
+        dispatch(fetchConversationMessages({ conversationId }));
+      }
+    };
 
     const connect = async () => {
       try {
         const ablyClient = await getSharedAblyClient(sessionToken);
-        if (!ablyClient) return;
-
-        // Subscribe to thread-list changes so the sidebar stays fresh.
-        // Apply patches in-place — no full refetch — to keep the UI feeling
-        // smooth and instant.
+        if (!ablyClient || cancelled) return;
         allChannel = ablyClient.channels.get("conversations:all");
-        allChannel.subscribe("thread-updated", (msg) => {
-          const { conversationId, thread } = (msg.data ?? {}) as {
-            conversationId?: string;
-            thread?: any;
-          };
-          if (!conversationId) return;
-          if (thread) {
-            dispatch(threadUpdatedRealtime({ conversationId, thread }));
-            // If the thread was previously closed and filtered out of the list,
-            // it won't be in state.threads — do a refresh so it reappears.
-            if (thread.status === "active") {
-              const alreadyInList = threadsRef.current.some(
-                (t) => t.conversation_id === conversationId,
-              );
-              if (!alreadyInList) {
-                dispatch(fetchConversationThreads(threadsFiltersRef.current));
-              }
-            }
-          } else {
-            // Sparse payload (legacy) — refetch list so we don't miss new threads.
-            dispatch(fetchConversationThreads(threadsFiltersRef.current));
-          }
-        });
-        allChannel.subscribe("thread-read", (msg) => {
-          const { conversationId } = (msg.data ?? {}) as {
-            conversationId?: string;
-          };
-          if (conversationId) dispatch(threadReadRealtime(conversationId));
-        });
-        // Another broker claimed an unassigned thread — remove it from our list.
-        // If WE claimed it, refresh our threads so the "Unassigned" badge disappears
-        // and our name appears instead.
-        allChannel.subscribe("thread-claimed", (msg) => {
-          const { conversationId, claimedByBrokerId } = (msg.data ?? {}) as {
-            conversationId?: string;
-            claimedByBrokerId?: number;
-          };
-          if (conversationId) {
-            if (claimedByBrokerId === currentUser?.id) {
-              // We claimed it — keep thread but refresh to drop "Unassigned" badge
-              dispatch(fetchConversationThreads(threadsFilters));
-            } else {
-              dispatch(removeThread(conversationId));
-            }
-          }
-        });
-        allChannel.subscribe("thread-deleted", (msg) => {
-          const { conversationId } = (msg.data ?? {}) as {
-            conversationId?: string;
-          };
-          if (conversationId) dispatch(removeThread(conversationId));
-        });
-        allChannel.subscribe("sms-delivery-failed", (msg) => {
-          const data = (msg.data ?? {}) as {
-            conversationId?: string | null;
-            errorMessage?: string | null;
-            errorCode?: string | number | null;
-          };
-          toast({
-            title: "SMS delivery failed",
-            description:
-              data.errorMessage ||
-              (data.errorCode
-                ? `Twilio error ${data.errorCode}`
-                : "A message could not be delivered."),
-            variant: "destructive",
-          });
-          if (
-            data.conversationId &&
-            currentThreadRef.current?.conversation_id === data.conversationId
-          ) {
-            dispatch(
-              fetchConversationMessages({
-                conversationId: data.conversationId,
-              }),
-            );
-          }
-        });
-        // Voicemail landed / got its transcript / was heard → refresh the open thread.
+        allChannel.subscribe("thread-updated", onThreadUpdated);
+        allChannel.subscribe("thread-read", onThreadRead);
+        allChannel.subscribe("thread-claimed", onThreadClaimed);
+        allChannel.subscribe("thread-deleted", onThreadDeleted);
+        allChannel.subscribe("sms-delivery-failed", onSmsFailed);
         voicemailChannel = ablyClient.channels.get("voice:voicemail");
-        const refreshIfOpen = (msg: AblyMessage) => {
-          const { conversationId } = (msg.data ?? {}) as {
-            conversationId?: string;
-          };
-          if (
-            conversationId &&
-            currentThreadRef.current?.conversation_id === conversationId
-          ) {
-            dispatch(fetchConversationMessages({ conversationId }));
-          }
-        };
         voicemailChannel.subscribe("new", refreshIfOpen);
         voicemailChannel.subscribe("transcribed", refreshIfOpen);
         voicemailChannel.subscribe("heard", refreshIfOpen);
-      } catch {
-        // Real-time unavailable — graceful degradation
+      } catch (err) {
+        logger.warn("[Conversations] realtime unavailable", err);
       }
     };
 
     connect();
 
     return () => {
-      // Only detach event listeners — keep the shared connection alive
-      allChannel?.unsubscribe();
-      voicemailChannel?.unsubscribe("new");
-      voicemailChannel?.unsubscribe("transcribed");
-      voicemailChannel?.unsubscribe("heard");
+      cancelled = true;
+      allChannel?.unsubscribe("thread-updated", onThreadUpdated);
+      allChannel?.unsubscribe("thread-read", onThreadRead);
+      allChannel?.unsubscribe("thread-claimed", onThreadClaimed);
+      allChannel?.unsubscribe("thread-deleted", onThreadDeleted);
+      allChannel?.unsubscribe("sms-delivery-failed", onSmsFailed);
+      voicemailChannel?.unsubscribe("new", refreshIfOpen);
+      voicemailChannel?.unsubscribe("transcribed", refreshIfOpen);
+      voicemailChannel?.unsubscribe("heard", refreshIfOpen);
     };
-  }, [dispatch, sessionToken, toast, currentUser?.id, threadsFilters]);
+  }, [dispatch, sessionToken]);
 
   // Re-subscribe to per-conversation channel when the active thread changes.
   // Uses the shared Ably singleton — only the channel subscription changes,
@@ -667,6 +663,9 @@ const Conversations = () => {
     let convChannel: AblyRealtimeChannel | null = null;
     let mounted = true; // Guard: detect if cleanup ran before async subscribe completed
     const convId = currentThread.conversation_id;
+    const onNewMessage = () => {
+      dispatch(fetchConversationMessages({ conversationId: convId }));
+    };
 
     const subscribe = async () => {
       try {
@@ -676,9 +675,7 @@ const Conversations = () => {
         if (!mounted || !ablyClient) return;
 
         convChannel = ablyClient.channels.get(`conversation:${convId}`);
-        await convChannel.subscribe("new-message", () => {
-          dispatch(fetchConversationMessages({ conversationId: convId }));
-        });
+        await convChannel.subscribe("new-message", onNewMessage);
       } catch {
         // Graceful degradation
       }
@@ -688,8 +685,13 @@ const Conversations = () => {
 
     return () => {
       mounted = false;
-      // Detach only this channel subscription — keep the shared client open
-      convChannel?.unsubscribe("new-message");
+      // Remove only our listener, then detach the per-thread channel so
+      // switching threads doesn't accumulate attached channels (billed as
+      // channel-minutes). The shared connection stays open.
+      if (convChannel) {
+        convChannel.unsubscribe("new-message", onNewMessage);
+        convChannel.detach().catch(() => undefined);
+      }
     };
   }, [currentThread?.conversation_id, dispatch, sessionToken]);
 
@@ -1158,14 +1160,14 @@ const Conversations = () => {
       const result = await dispatch(sendMessage(data)).unwrap();
       const conversationId = result.conversation_id;
 
-      // Refresh thread list in background
-      dispatch(fetchConversationThreads(threadsFilters));
-
-      // Immediately load the new conversation so the user sees it without
-      // having to manually find and click on it in the sidebar.
+      // Open the new conversation right away. It must become the current
+      // thread first — otherwise the messages reducer's stale-response guard
+      // discards its messages whenever another thread was already open.
       if (conversationId) {
-        await dispatch(fetchConversationMessages({ conversationId })).unwrap();
-        setMobilePanel("chat");
+        const thread = await dispatch(
+          fetchConversationThreadById(conversationId),
+        ).unwrap();
+        if (thread) handleSelectThread(thread);
       }
 
       toast({ title: "Success", description: "New conversation started" });
@@ -1443,16 +1445,25 @@ const Conversations = () => {
                     <DropdownMenuContent align="end" className="w-48">
                       <DropdownMenuLabel>Filter by Status</DropdownMenuLabel>
                       <DropdownMenuSeparator />
-                      {["all", "active", "closed"].map((s) => (
+                      {/* The API's default ("all") is the active inbox, so
+                          "All" and "Active" were identical — show two honest options. */}
+                      {(
+                        [
+                          { value: "all", label: "Active" },
+                          { value: "closed", label: "Closed" },
+                        ] as const
+                      ).map((opt) => (
                         <DropdownMenuItem
-                          key={s}
-                          onClick={() => handleStatusFilter(s)}
+                          key={opt.value}
+                          onClick={() => handleStatusFilter(opt.value)}
                           className={cn(
-                            selectedStatus === s &&
+                            (selectedStatus === opt.value ||
+                              (opt.value === "all" &&
+                                selectedStatus === "active")) &&
                               "bg-primary/10 text-primary",
                           )}
                         >
-                          {s.charAt(0).toUpperCase() + s.slice(1)}
+                          {opt.label}
                         </DropdownMenuItem>
                       ))}
                       <DropdownMenuSeparator />
@@ -1920,6 +1931,14 @@ const Conversations = () => {
                         </div>
                       );
                     })}
+                    <LoadMoreSentinel
+                      hasMore={
+                        threadsPagination.page < threadsPagination.totalPages
+                      }
+                      loading={isLoadingMoreThreads}
+                      onLoadMore={() => dispatch(fetchMoreConversationThreads())}
+                      label="Load more conversations"
+                    />
                   </TooltipProvider>
                 )}
               </div>
@@ -2220,17 +2239,10 @@ const Conversations = () => {
                                         onDark={isOutbound}
                                       />
                                     ) : null}
-                                    {/* token query param required — <audio> can't send Authorization header */}
-                                    <audio
-                                      controls
-                                      preload="metadata"
-                                      className="w-full h-8 rounded"
-                                      style={{
-                                        colorScheme: isOutbound
-                                          ? "dark"
-                                          : "light",
-                                      }}
-                                      src={`/api/voice/recording/${message.external_id}?token=${encodeURIComponent(sessionToken ?? "")}`}
+                                    <RecordingPlayer
+                                      callSid={String(message.external_id)}
+                                      isVoicemail={!!(message as any).is_voicemail}
+                                      onDark={isOutbound}
                                       onPlay={() => {
                                         if (
                                           (message as any).is_voicemail &&
@@ -2243,22 +2255,6 @@ const Conversations = () => {
                                           );
                                       }}
                                     />
-                                    <a
-                                      href={`/api/voice/recording/${message.external_id}?download=1&token=${encodeURIComponent(sessionToken ?? "")}`}
-                                      download={`${(message as any).is_voicemail ? "voicemail" : "call"}-${message.external_id}.mp3`}
-                                      className={cn(
-                                        "flex items-center gap-1.5 text-xs rounded-lg px-2.5 py-1.5 font-medium transition-colors",
-                                        isOutbound
-                                          ? "bg-white/10 text-white/80 hover:bg-white/20"
-                                          : "bg-muted-foreground/10 text-muted-foreground hover:bg-muted-foreground/20",
-                                      )}
-                                    >
-                                      <Download className="h-3.5 w-3.5" />
-                                      Download{" "}
-                                      {(message as any).is_voicemail
-                                        ? "voicemail"
-                                        : "recording"}
-                                    </a>
                                   </div>
                                 ) : message.communication_type === "call" &&
                                   !(message as any).recording_url &&

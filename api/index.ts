@@ -244,15 +244,31 @@ async function fetchThreadPayloadForAbly(
   };
 }
 
-/** Publish conversations:all / thread-updated with a full (or minimal) thread payload. */
+/**
+ * Realtime payloads on shared channels are visible to every signed-in broker,
+ * so they carry NO contact PII (name, phone, email, preview, body). Browsers
+ * re-fetch the thread/messages through the access-checked REST API.
+ */
+function sparseThreadEvent(conversationId: string, row: any) {
+  return {
+    conversationId,
+    thread: {
+      conversation_id: conversationId,
+      status: row?.status ?? "active",
+      last_message_at: row?.last_message_at ?? null,
+      unread_count: row?.unread_count ?? null,
+    },
+  };
+}
+
+/** Publish conversations:all / thread-updated (sparse — see sparseThreadEvent). */
 async function publishThreadUpdated(
   conversationId: string,
   extra?: Record<string, unknown>,
 ) {
   const thread = await fetchThreadPayloadForAbly(conversationId);
   await publishToAbly("conversations:all", "thread-updated", {
-    conversationId,
-    thread: thread ?? { status: "active", conversation_id: conversationId },
+    ...sparseThreadEvent(conversationId, thread),
     ...extra,
   });
 }
@@ -269,7 +285,6 @@ async function publishConversationNewMessage(
     conversationId,
     direction: data.direction,
     communicationType: data.communicationType,
-    body: (data.body ?? "").slice(0, 200),
   });
 }
 
@@ -34743,13 +34758,21 @@ const handleDeleteConversationMessage: RequestHandler = async (req, res) => {
       `UPDATE conversation_threads ct
        SET
          message_count = (SELECT COUNT(*) FROM communications c WHERE c.conversation_id = ct.conversation_id AND c.tenant_id = ct.tenant_id),
-         last_message_at = (SELECT MAX(c.created_at) FROM communications c WHERE c.conversation_id = ct.conversation_id AND c.tenant_id = ct.tenant_id),
+         -- last_message_at is NOT NULL: keep the old value when the last message is deleted
+         last_message_at = COALESCE((SELECT MAX(c.created_at) FROM communications c WHERE c.conversation_id = ct.conversation_id AND c.tenant_id = ct.tenant_id), ct.last_message_at),
          last_message_preview = (SELECT LEFT(REGEXP_REPLACE(REGEXP_REPLACE(c.body, '<[^>]*>', ' '), '\\s+', ' '), 200)
                                   FROM communications c WHERE c.conversation_id = ct.conversation_id AND c.tenant_id = ct.tenant_id ORDER BY c.created_at DESC LIMIT 1),
          updated_at = NOW()
        WHERE ct.conversation_id = ? AND ct.tenant_id = ?`,
       [conversationId, MORTGAGE_TENANT_ID],
     );
+
+    // Other open browsers: refresh the thread row and, if open, its messages.
+    await publishThreadUpdated(String(conversationId)).catch(() => undefined);
+    await publishConversationNewMessage(String(conversationId), {
+      direction: "outbound",
+      communicationType: "internal_note",
+    }).catch(() => undefined);
 
     return res.json({ success: true, messageId });
   } catch (error) {
@@ -34942,6 +34965,32 @@ const handleSendMessage: RequestHandler = async (req, res) => {
               "This contact is assigned to another broker. You do not have permission to message them.",
           });
         }
+      }
+    }
+
+    // Existing thread: the sender must be able to see it (same rule as the
+    // list) — e.g. another broker's claimed unknown-caller thread.
+    if (!isSuperAdmin && typeof conversation_id === "string" && conversation_id) {
+      const [visRows] = await pool.query<RowDataPacket[]>(
+        `SELECT
+           EXISTS(SELECT 1 FROM conversation_threads x
+                  WHERE x.conversation_id = ? AND x.tenant_id = ?) AS thread_exists,
+           EXISTS(SELECT 1 FROM conversation_threads ct
+                  WHERE ct.conversation_id = ? AND ct.tenant_id = ?
+                    AND ${conversationVisibleToBrokerSql("ct")}) AS visible`,
+        [
+          conversation_id,
+          MORTGAGE_TENANT_ID,
+          conversation_id,
+          MORTGAGE_TENANT_ID,
+          ...conversationVisibleToBrokerParams(brokerId),
+        ],
+      );
+      if (Number(visRows[0]?.thread_exists) === 1 && Number(visRows[0]?.visible) !== 1) {
+        return res.status(403).json({
+          success: false,
+          error: "This conversation is assigned to another broker.",
+        });
       }
     }
 
@@ -35348,82 +35397,94 @@ const handleSendMessage: RequestHandler = async (req, res) => {
 
     const communicationId = result.insertId;
 
-    if (communication_type === "email") {
-      await upsertEmailThread({
-        tenantId: MORTGAGE_TENANT_ID,
-        commId: communicationId,
-        conversationId: finalConversationId,
-        applicationId: application_id || null,
-        leadId: lead_id || null,
-        fromUserId: null,
-        fromBrokerId: brokerId,
-        toUserId: client_id || null,
-        toBrokerId: null,
-        direction: "outbound",
-        body: processedBody,
-        recipientEmail: finalRecipientEmail || null,
-      });
-    } else {
-      await upsertConversationThread({
-        tenantId: MORTGAGE_TENANT_ID,
-        commId: communicationId,
-        conversationId: finalConversationId,
-        applicationId: application_id || null,
-        leadId: lead_id || null,
-        fromUserId: null,
-        fromBrokerId: brokerId,
-        toUserId: client_id || null,
-        toBrokerId: null,
-        communicationType: communication_type,
-        direction: "outbound",
-        body: processedBody,
-        inboxNumber: fromNumber || null,
-        recipientPhone: finalRecipientPhone || null,
-      });
-    }
-
-    // Ownership-aware inbox_number refresh:
-    //   - If broker has a personal number, ALWAYS overwrite the thread's
-    //     inbox_number with it (Rule 1: absolute priority). This ensures
-    //     transitions from shared→personal take effect immediately and the
-    //     sidebar displays the current owner's line.
-    //   - Otherwise, only stamp inbox_number if it was NULL (don't overwrite
-    //     an existing shared-pool number).
-    if (fromNumber) {
-      if (brokerPersonalNumber && fromNumber === brokerPersonalNumber) {
-        await pool.query(
-          `UPDATE conversation_threads
-           SET inbox_number = ?, updated_at = NOW()
-           WHERE conversation_id = ? AND tenant_id = ?
-             AND (inbox_number IS NULL OR inbox_number <> ?)`,
-          [fromNumber, finalConversationId, MORTGAGE_TENANT_ID, fromNumber],
-        );
+    // Thread side effects (preview/last_message_at, inbox number, auto-claim,
+    // reopen) run only AFTER the provider accepted the message — a failed send
+    // must not rewrite the thread preview or claim a shared-inbox thread.
+    const applyOutboundThreadEffects = async () => {
+      if (communication_type === "email") {
+        await upsertEmailThread({
+          tenantId: MORTGAGE_TENANT_ID,
+          commId: communicationId,
+          conversationId: finalConversationId,
+          applicationId: application_id || null,
+          leadId: lead_id || null,
+          fromUserId: null,
+          fromBrokerId: brokerId,
+          toUserId: client_id || null,
+          toBrokerId: null,
+          direction: "outbound",
+          body: processedBody,
+          recipientEmail: finalRecipientEmail || null,
+        });
       } else {
-        await pool.query(
-          `UPDATE conversation_threads
-           SET inbox_number = ?, updated_at = NOW()
-           WHERE conversation_id = ? AND tenant_id = ? AND inbox_number IS NULL`,
-          [fromNumber, finalConversationId, MORTGAGE_TENANT_ID],
-        );
+        await upsertConversationThread({
+          tenantId: MORTGAGE_TENANT_ID,
+          commId: communicationId,
+          conversationId: finalConversationId,
+          applicationId: application_id || null,
+          leadId: lead_id || null,
+          fromUserId: null,
+          fromBrokerId: brokerId,
+          toUserId: client_id || null,
+          toBrokerId: null,
+          communicationType: communication_type,
+          direction: "outbound",
+          body: processedBody,
+          inboxNumber: fromNumber || null,
+          recipientPhone: finalRecipientPhone || null,
+        });
       }
-    }
 
-    // Auto-claim: if this thread was previously unassigned (shared inbox),
-    // assign it to the broker who just replied. This removes it from other
-    // brokers' unassigned queues and makes it a personal thread.
-    const [claimResult] = await pool.query<any>(
-      `UPDATE conversation_threads
-       SET broker_id = ?, updated_at = NOW()
-       WHERE conversation_id = ? AND tenant_id = ? AND broker_id IS NULL`,
-      [brokerId, finalConversationId, MORTGAGE_TENANT_ID],
-    );
-    // Only notify if an actual claim happened (affectedRows > 0)
-    if (claimResult.affectedRows > 0) {
-      await publishToAbly("conversations:all", "thread-claimed", {
-        conversationId: finalConversationId,
-        claimedByBrokerId: brokerId,
-      });
-    }
+      // Ownership-aware inbox_number refresh:
+      //   - If broker has a personal number, ALWAYS overwrite the thread's
+      //     inbox_number with it (Rule 1: absolute priority). This ensures
+      //     transitions from shared→personal take effect immediately and the
+      //     sidebar displays the current owner's line.
+      //   - Otherwise, only stamp inbox_number if it was NULL (don't overwrite
+      //     an existing shared-pool number).
+      if (fromNumber) {
+        if (brokerPersonalNumber && fromNumber === brokerPersonalNumber) {
+          await pool.query(
+            `UPDATE conversation_threads
+             SET inbox_number = ?, updated_at = NOW()
+             WHERE conversation_id = ? AND tenant_id = ?
+               AND (inbox_number IS NULL OR inbox_number <> ?)`,
+            [fromNumber, finalConversationId, MORTGAGE_TENANT_ID, fromNumber],
+          );
+        } else {
+          await pool.query(
+            `UPDATE conversation_threads
+             SET inbox_number = ?, updated_at = NOW()
+             WHERE conversation_id = ? AND tenant_id = ? AND inbox_number IS NULL`,
+            [fromNumber, finalConversationId, MORTGAGE_TENANT_ID],
+          );
+        }
+      }
+
+      // Auto-claim: if this thread was previously unassigned (shared inbox),
+      // assign it to the broker who just replied. This removes it from other
+      // brokers' unassigned queues and makes it a personal thread.
+      const [claimResult] = await pool.query<any>(
+        `UPDATE conversation_threads
+         SET broker_id = ?, updated_at = NOW()
+         WHERE conversation_id = ? AND tenant_id = ? AND broker_id IS NULL`,
+        [brokerId, finalConversationId, MORTGAGE_TENANT_ID],
+      );
+      // Only notify if an actual claim happened (affectedRows > 0)
+      if (claimResult.affectedRows > 0) {
+        await publishToAbly("conversations:all", "thread-claimed", {
+          conversationId: finalConversationId,
+          claimedByBrokerId: brokerId,
+        });
+      }
+      // Replying to a closed thread reopens it (the UI says so).
+      await pool.query(
+        `UPDATE conversation_threads
+         SET status = 'active', archived_at = NULL, updated_at = NOW()
+         WHERE conversation_id = ? AND tenant_id = ? AND status <> 'active'`,
+        [finalConversationId, MORTGAGE_TENANT_ID],
+      );
+    };
 
     // Send the actual message
     let sendResult: any = { success: false, error: "Unknown error" };
@@ -35618,10 +35679,13 @@ const handleSendMessage: RequestHandler = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: `Failed to send ${communication_type}: ${sendResult.error}`,
+        error: `Failed to send ${communication_type}: ${sendResult.error}`,
         communication_id: communicationId,
         conversation_id: finalConversationId,
       });
     }
+
+    await applyOutboundThreadEffects();
 
     // Notify connected browsers in real-time so the thread list and message panel
     // update immediately without requiring a manual page refresh.
@@ -35633,44 +35697,19 @@ const handleSendMessage: RequestHandler = async (req, res) => {
           conversationId: finalConversationId,
           direction: "outbound",
           communicationType: communication_type,
-          body: processedBody.slice(0, 200),
         },
       );
-      // Fetch the freshly-updated thread row so other clients can patch their
-      // sidebar in-place (no full refetch needed).
+      // Sparse, PII-free event; other browsers re-fetch via the REST API.
       const [refreshedThread] = await pool.query<RowDataPacket[]>(
-        `SELECT ct.*, la.application_number,
-                COALESCE(
-                  ct.client_name,
-                  CONCAT(cl.first_name, ' ', cl.last_name),
-                  CONCAT(cb.first_name, ' ', cb.last_name),
-                  CONCAT(pb.first_name, ' ', pb.last_name)
-                ) AS client_name,
-                CONCAT(cl.first_name, ' ', cl.last_name) AS client_full_name
-         FROM conversation_threads ct
-         LEFT JOIN loan_applications la ON ct.application_id = la.id
-         LEFT JOIN clients cl ON ct.client_id = cl.id
-         LEFT JOIN brokers cb ON ct.contact_broker_id = cb.id
-         LEFT JOIN brokers pb ON pb.tenant_id = ct.tenant_id
-           AND ct.client_name IS NULL AND ct.client_id IS NULL AND ct.contact_broker_id IS NULL
-           AND ct.client_phone IS NOT NULL
-           AND RIGHT(REGEXP_REPLACE(pb.phone, '[^0-9]', ''), 10)
-               = RIGHT(REGEXP_REPLACE(ct.client_phone, '[^0-9]', ''), 10)
-         WHERE ct.conversation_id = ? AND ct.tenant_id = ?
-         LIMIT 1`,
+        `SELECT status, last_message_at, unread_count FROM conversation_threads
+         WHERE conversation_id = ? AND tenant_id = ? LIMIT 1`,
         [finalConversationId, MORTGAGE_TENANT_ID],
       );
-      await publishToAbly("conversations:all", "thread-updated", {
-        conversationId: finalConversationId,
-        thread: refreshedThread[0]
-          ? {
-              ...refreshedThread[0],
-              tags: refreshedThread[0].tags
-                ? JSON.parse(refreshedThread[0].tags)
-                : [],
-            }
-          : null,
-      });
+      await publishToAbly(
+        "conversations:all",
+        "thread-updated",
+        sparseThreadEvent(finalConversationId, refreshedThread[0]),
+      );
     } catch (ablyErr) {
       console.warn("Ably publish failed (non-fatal):", ablyErr);
     }
@@ -36053,10 +36092,11 @@ const handleUpdateConversation: RequestHandler = async (req, res) => {
     // so close/reopen/priority/tag changes appear instantly without a refetch.
     if (updatedThreadPayload) {
       try {
-        await publishToAbly("conversations:all", "thread-updated", {
-          conversationId,
-          thread: updatedThreadPayload,
-        });
+        await publishToAbly(
+          "conversations:all",
+          "thread-updated",
+          sparseThreadEvent(conversationId, updatedThreadPayload),
+        );
       } catch (publishErr) {
         console.warn("⚠️ Ably publish (thread-updated) failed:", publishErr);
       }
@@ -36084,13 +36124,15 @@ const handleDeleteConversation: RequestHandler = async (req, res) => {
     const conversationId = req.params.conversationId as string;
     const brokerId = (req as any).brokerId;
 
-    // Verify broker has access — admins can delete any thread; brokers can delete own or unassigned
+    // Permanent delete: admins can delete any thread; other brokers only
+    // threads assigned to them. Shared-inbox (unassigned) threads belong to
+    // the whole team, so a non-admin can close them but not erase them.
     const brokerRole = (req as any).brokerRole;
     const isAdminAccess = isAdminRole(brokerRole);
     const [threadCheck] = await pool.query<RowDataPacket[]>(
       `SELECT id FROM conversation_threads
        WHERE conversation_id = ? AND tenant_id = ?
-         AND (broker_id = ? OR broker_id IS NULL OR ?)`,
+         AND (broker_id = ? OR ?)`,
       [conversationId, MORTGAGE_TENANT_ID, brokerId, isAdminAccess],
     );
 
@@ -36201,64 +36243,66 @@ const handleGetConversationTemplates: RequestHandler = async (req, res) => {
 const handleGetConversationStats: RequestHandler = async (req, res) => {
   try {
     const brokerId = (req as any).brokerId;
+    const isAdmin = isAdminRole((req as any).brokerRole);
+    // Same scope as the thread list: admins see the whole tenant, others see
+    // their visible threads (assigned, shared inbox, owned clients).
+    const scopeSql = isAdmin ? "1=1" : conversationVisibleToBrokerSql("ct");
+    const scopeParams = isAdmin ? [] : conversationVisibleToBrokerParams(brokerId);
+    const baseWhere = `ct.tenant_id = ? AND (ct.last_message_type IS NULL OR ct.last_message_type <> 'email') AND ${scopeSql}`;
+    const baseParams = [MORTGAGE_TENANT_ID, ...scopeParams];
 
-    // Total conversations
-    const [totalResult] = await pool.query<RowDataPacket[]>(
-      `SELECT COUNT(*) as total FROM conversation_threads 
-       WHERE broker_id = ? AND tenant_id = ?`,
-      [brokerId, MORTGAGE_TENANT_ID],
+    const [[threadAgg], [todayResult], [channelResult], [respResult]] =
+      await Promise.all([
+        pool.query<RowDataPacket[]>(
+          `SELECT COUNT(*) AS total,
+                  SUM(ct.status = 'active') AS active,
+                  COALESCE(SUM(ct.unread_count), 0) AS unread,
+                  SUM(ct.priority = 'low') AS p_low,
+                  SUM(ct.priority = 'normal') AS p_normal,
+                  SUM(ct.priority = 'high') AS p_high,
+                  SUM(ct.priority = 'urgent') AS p_urgent
+           FROM conversation_threads ct WHERE ${baseWhere}`,
+          baseParams,
+        ),
+        pool.query<RowDataPacket[]>(
+          `SELECT COUNT(*) AS today_messages FROM communications
+           WHERE from_broker_id = ? AND tenant_id = ? AND created_at >= CURDATE()`,
+          [brokerId, MORTGAGE_TENANT_ID],
+        ),
+        pool.query<RowDataPacket[]>(
+          `SELECT c.communication_type, COUNT(*) AS count
+           FROM communications c
+           JOIN conversation_threads ct
+             ON c.conversation_id = ct.conversation_id AND ct.tenant_id = c.tenant_id
+           WHERE c.tenant_id = ? AND c.created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+             AND ${baseWhere.replace("ct.tenant_id = ? AND ", "")}
+           GROUP BY c.communication_type`,
+          [MORTGAGE_TENANT_ID, ...scopeParams],
+        ),
+        // Avg minutes from an inbound SMS to the next outbound reply in the
+        // same thread (last 30 days, replies within 7 days).
+        pool.query<RowDataPacket[]>(
+          `SELECT AVG(TIMESTAMPDIFF(MINUTE, i.created_at, (
+                    SELECT MIN(o.created_at) FROM communications o
+                    WHERE o.tenant_id = i.tenant_id AND o.conversation_id = i.conversation_id
+                      AND o.direction = 'outbound' AND o.created_at > i.created_at
+                      AND o.created_at < i.created_at + INTERVAL 7 DAY))) AS avg_min
+           FROM communications i
+           JOIN conversation_threads ct
+             ON ct.conversation_id = i.conversation_id AND ct.tenant_id = i.tenant_id
+           WHERE i.tenant_id = ? AND i.direction = 'inbound' AND i.communication_type = 'sms'
+             AND i.created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
+             AND ${baseWhere.replace("ct.tenant_id = ? AND ", "")}`,
+          [MORTGAGE_TENANT_ID, ...scopeParams],
+        ),
+      ]);
+    const totalResult = [{ total: Number(threadAgg[0]?.total || 0) }];
+    const activeResult = [{ active: Number(threadAgg[0]?.active || 0) }];
+    const unreadResult = [{ unread: Number(threadAgg[0]?.unread || 0) }];
+    const priorityResult = (["low", "normal", "high", "urgent"] as const).map(
+      (priority) => ({ priority, count: Number(threadAgg[0]?.[`p_${priority}`] || 0) }),
     );
-
-    // Active conversations
-    const [activeResult] = await pool.query<RowDataPacket[]>(
-      `SELECT COUNT(*) as active FROM conversation_threads 
-       WHERE broker_id = ? AND tenant_id = ? AND status = 'active'`,
-      [brokerId, MORTGAGE_TENANT_ID],
-    );
-
-    // Unread messages
-    const [unreadResult] = await pool.query<RowDataPacket[]>(
-      `SELECT COALESCE(SUM(unread_count), 0) as unread 
-       FROM conversation_threads 
-       WHERE broker_id = ? AND tenant_id = ?`,
-      [brokerId, MORTGAGE_TENANT_ID],
-    );
-
-    // Today's messages
-    const [todayResult] = await pool.query<RowDataPacket[]>(
-      `SELECT COUNT(*) as today_messages 
-       FROM communications 
-       WHERE from_broker_id = ? AND tenant_id = ? 
-         AND DATE(created_at) = CURDATE()`,
-      [brokerId, MORTGAGE_TENANT_ID],
-    );
-
-    // Channel breakdown
-    const [channelResult] = await pool.query<RowDataPacket[]>(
-      `SELECT 
-        communication_type,
-        COUNT(*) as count
-      FROM communications c
-      JOIN conversation_threads ct ON c.conversation_id = ct.conversation_id
-      WHERE ct.broker_id = ? AND c.tenant_id = ?
-        AND c.created_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)
-      GROUP BY communication_type`,
-      [brokerId, MORTGAGE_TENANT_ID],
-    );
-
-    // Priority breakdown
-    const [priorityResult] = await pool.query<RowDataPacket[]>(
-      `SELECT 
-        priority,
-        COUNT(*) as count
-      FROM conversation_threads 
-      WHERE broker_id = ? AND tenant_id = ?
-      GROUP BY priority`,
-      [brokerId, MORTGAGE_TENANT_ID],
-    );
-
-    // Calculate average response time (mock for now)
-    const avgResponseTime = 45; // 45 minutes average
+    const avgResponseTime = Math.round(Number(respResult[0]?.avg_min || 0));
 
     const stats = {
       total_conversations: totalResult[0]?.total || 0,
@@ -37534,7 +37578,6 @@ async function finishVoicemailIntelTranscript(
     await publishToAbly("voice:voicemail", "transcribed", {
       commId,
       conversationId: row.conversation_id,
-      transcription: best.text,
     }).catch(() => undefined);
     await publishThreadUpdated(String(row.conversation_id)).catch(() => undefined);
   }
@@ -37665,10 +37708,10 @@ async function ingestVoicemailRecording(params: {
   await publishToAbly("voice:voicemail", "new", {
     commId,
     conversationId,
+    // Caller number only (line members see it in the toast anyway); no
+    // transcript, callSid or recording data on this shared channel.
     from: caller,
-    to: line?.e164 ?? params.to,
     durationSec: params.durationSec,
-    callSid: params.callSid,
     lineId: line?.id ?? null,
   }).catch(() => undefined);
   await publishThreadUpdated(conversationId).catch(() => undefined);
@@ -39709,7 +39752,6 @@ const handleVoicemailTranscription: RequestHandler = async (req, res) => {
       await publishToAbly("voice:voicemail", "transcribed", {
         commId: row.id,
         conversationId: row.conversation_id,
-        transcription: TranscriptionText || "",
       }).catch(() => undefined);
     }
     // One alert per voicemail, now with the transcript (or without, on failure).
@@ -40426,6 +40468,57 @@ const handleRecordingStatus: RequestHandler = async (req, res) => {
  * Query params:
  *   ?download=1  → adds Content-Disposition: attachment (triggers file save)
  */
+const RECORDING_MEDIA_TOKEN_PURPOSE = "recording-media";
+const RECORDING_MEDIA_TOKEN_TTL_SEC = 15 * 60;
+
+/**
+ * GET /api/voice/recording/:callSid/link — mint a short-lived URL for <audio>
+ * / download. The token is valid only for this recording and 15 minutes, so
+ * the CRM session token never ends up in URLs, logs or browser history.
+ */
+const handleGetRecordingLink: RequestHandler = async (req, res) => {
+  try {
+    const { callSid } = req.params as { callSid: string };
+    const brokerId = (req as any).brokerId as number;
+    const role = String((req as any).brokerRole || "");
+    const [rows] = await pool.query<RowDataPacket[]>(
+      `SELECT c.recording_url, c.phone_line_id, c.to_broker_id, c.from_broker_id
+       FROM communications c
+       WHERE c.external_id = ? AND c.communication_type = 'call' AND c.tenant_id = ?
+       LIMIT 1`,
+      [callSid, MORTGAGE_TENANT_ID],
+    );
+    if (!rows.length || !rows[0].recording_url) {
+      return res.status(404).json({ success: false, error: "Recording not found" });
+    }
+    if (
+      !(await canAccessCallRow(brokerId, role, {
+        phone_line_id: rows[0].phone_line_id ?? null,
+        to_broker_id: rows[0].to_broker_id ?? null,
+        from_broker_id: rows[0].from_broker_id ?? null,
+      }))
+    ) {
+      return res.status(403).json({ success: false, error: "Access denied" });
+    }
+    const mt = jwt.sign(
+      { purpose: RECORDING_MEDIA_TOKEN_PURPOSE, sid: callSid, brokerId },
+      JWT_SECRET,
+      { algorithm: "HS256", expiresIn: RECORDING_MEDIA_TOKEN_TTL_SEC },
+    );
+    const base = `/api/voice/recording/${encodeURIComponent(callSid)}?mt=${encodeURIComponent(mt)}`;
+    res.setHeader("Cache-Control", "no-store");
+    return res.json({
+      success: true,
+      url: base,
+      download_url: `${base}&download=1`,
+      expires_at: new Date(Date.now() + RECORDING_MEDIA_TOKEN_TTL_SEC * 1000).toISOString(),
+    });
+  } catch (err) {
+    console.error("[handleGetRecordingLink] Error:", err);
+    return res.status(500).json({ success: false, error: "Failed to create recording link" });
+  }
+};
+
 const handleGetRecording: RequestHandler = async (req, res) => {
   try {
     const { callSid } = req.params as { callSid: string };
@@ -40436,8 +40529,10 @@ const handleGetRecording: RequestHandler = async (req, res) => {
     const authHeader = req.headers.authorization;
     if (authHeader?.startsWith("Bearer ")) {
       sessionToken = authHeader.substring(7);
+    } else if (typeof req.query.mt === "string") {
+      sessionToken = req.query.mt; // scoped media token (preferred in URLs)
     } else if (typeof req.query.token === "string") {
-      sessionToken = req.query.token;
+      sessionToken = req.query.token; // legacy: full session token in URL
     }
     if (!sessionToken) {
       return res.status(401).json({ success: false, error: "Unauthorized" });
@@ -40447,8 +40542,13 @@ const handleGetRecording: RequestHandler = async (req, res) => {
       const decoded = jwt.verify(sessionToken, JWT_SECRET, {
         algorithms: ["HS256"],
       }) as any;
-      if (decoded.userType !== "broker") throw new Error("not a broker");
-      if (await isJtiRevoked(decoded.jti)) throw new Error("revoked");
+      if (decoded.purpose === RECORDING_MEDIA_TOKEN_PURPOSE) {
+        // Short-lived token minted by /link for exactly this recording.
+        if (decoded.sid !== callSid) throw new Error("wrong recording");
+      } else {
+        if (decoded.userType !== "broker") throw new Error("not a broker");
+        if (await isJtiRevoked(decoded.jti)) throw new Error("revoked");
+      }
       brokerId = decoded.brokerId as number;
     } catch {
       return res.status(401).json({ success: false, error: "Invalid session" });
@@ -44937,7 +45037,6 @@ function createServer() {
               conversationId: commRow[0].conversation_id,
               errorCode: ErrorCode ?? null,
               errorMessage: ErrorMessage ?? null,
-              to: To ?? null,
             });
           }
         } catch (ablyErr) {
@@ -45199,6 +45298,11 @@ function createServer() {
     "/api/voice/voicemail-transcription",
     twilioWebhookGuard,
     handleVoicemailTranscription,
+  );
+  expressApp.get(
+    "/api/voice/recording/:callSid/link",
+    verifyBrokerSession,
+    handleGetRecordingLink,
   );
   expressApp.get("/api/voice/recording/:callSid", handleGetRecording);
   expressApp.get(
