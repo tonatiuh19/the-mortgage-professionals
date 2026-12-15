@@ -6,7 +6,7 @@ import type {
 import { getSharedAblyClient } from "@/lib/ably-client";
 import { useFormik } from "formik";
 import * as Yup from "yup";
-import { useLocation } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import {
   MessageCircle,
   Phone,
@@ -166,6 +166,7 @@ import {
   fetchConversationStats,
   fetchCallHistory,
   setCurrentThread,
+  fetchConversationThreadById,
   clearCurrentThread,
   setThreadsFilters,
   markConversationAsRead,
@@ -205,6 +206,10 @@ const MESSAGE_CHANNELS_ENABLED = SMS_CHANNEL_ENABLED;
 const Conversations = () => {
   const dispatch = useAppDispatch();
   const location = useLocation();
+  const navigate = useNavigate();
+  // Guards against double-send (double click / repeated Enter while in flight).
+  const sendInFlightRef = useRef(false);
+  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const {
     threads,
     currentThread,
@@ -751,6 +756,11 @@ const Conversations = () => {
   }, [messages, dispatch]);
 
   const handleSelectThread = (thread: ConversationThread) => {
+    const params = new URLSearchParams(location.search);
+    if (params.get("conversation") !== thread.conversation_id) {
+      params.set("conversation", thread.conversation_id);
+      navigate({ search: params.toString() }, { replace: true });
+    }
     // Reset initial-load tracker so the new thread shows its spinner
     initialLoadedThreadRef.current = null;
     dispatch(setCurrentThread(thread));
@@ -772,11 +782,63 @@ const Conversations = () => {
     }
   };
 
+  // Deep link: /admin/conversations?conversation=<id> (voicemail emails,
+  // notifications, SMS alerts). Opens the thread even if it's beyond the
+  // first page or closed; toasts when it's gone or not visible to this user.
+  const deepLinkConversationId = new URLSearchParams(location.search).get(
+    "conversation",
+  );
+  const handledDeepLinkRef = useRef<string | null>(null);
+  useEffect(() => {
+    const id = deepLinkConversationId;
+    if (!id || handledDeepLinkRef.current === id) return;
+    if (currentThread?.conversation_id === id) {
+      handledDeepLinkRef.current = id;
+      return;
+    }
+    handledDeepLinkRef.current = id;
+    const local = threads.find((t) => t.conversation_id === id);
+    if (local) {
+      handleSelectThread(local);
+      return;
+    }
+    dispatch(fetchConversationThreadById(id))
+      .unwrap()
+      .then((thread) => {
+        if (thread) handleSelectThread(thread);
+        else
+          toast({
+            title: "Conversation not available",
+            description: "It may have been deleted or isn't assigned to you.",
+            variant: "destructive",
+          });
+      })
+      .catch((err) => {
+        logger.error("[Conversations] deep link failed", err);
+        toast({
+          title: "Couldn't open conversation",
+          description: typeof err === "string" ? err : "Please try again.",
+          variant: "destructive",
+        });
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deepLinkConversationId]);
+
   const handleSearch = (query: string) => {
     setSearchQuery(query);
-    dispatch(setThreadsFilters({ search: query }));
-    dispatch(fetchConversationThreads({ ...threadsFilters, search: query }));
+    if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
+    searchDebounceRef.current = setTimeout(() => {
+      dispatch(setThreadsFilters({ search: query }));
+      dispatch(fetchConversationThreads({ ...threadsFilters, search: query }));
+    }, 300);
   };
+
+  useEffect(
+    () => () => {
+      if (searchDebounceRef.current) clearTimeout(searchDebounceRef.current);
+    },
+    [],
+  );
 
   const handleCloseThread = (
     thread: ConversationThread,
@@ -891,6 +953,16 @@ const Conversations = () => {
   };
 
   const handleSendMessage = async () => {
+    if (sendInFlightRef.current) return;
+    sendInFlightRef.current = true;
+    try {
+      await sendMessageNow();
+    } finally {
+      sendInFlightRef.current = false;
+    }
+  };
+
+  const sendMessageNow = async () => {
     if (!MESSAGE_CHANNELS_ENABLED) {
       toast({
         title: "Messaging paused",
@@ -1897,6 +1969,7 @@ const Conversations = () => {
                       size="icon"
                       className="md:hidden h-7 w-7"
                       onClick={() => setMobilePanel("list")}
+                      aria-label="Back to conversations"
                     >
                       <ChevronLeft className="h-4 w-4" />
                     </Button>
@@ -2872,8 +2945,10 @@ const Conversations = () => {
                     />
                     <Button
                       onClick={handleSendMessage}
+                      aria-label="Send message"
                       disabled={
                         !MESSAGE_CHANNELS_ENABLED ||
+                        isSendingMessage ||
                         (!messageText.trim() && !mmsAttachment) ||
                         isUploadingMMS
                       }
@@ -2947,6 +3022,7 @@ const Conversations = () => {
                     size="icon"
                     className="md:hidden h-7 w-7"
                     onClick={() => setMobilePanel("list")}
+                    aria-label="Back to conversations"
                   >
                     <ChevronLeft className="h-4 w-4" />
                   </Button>

@@ -4683,10 +4683,22 @@ paths:
       parameters:
         - in: query
           name: search
+          description: Matches name, email, phone (also digits-only, e.g. "555-0142"), and linked broker/client names.
           schema: { type: string }
         - in: query
           name: channel
           schema: { type: string, enum: [email, sms] }
+        - in: query
+          name: conversation_id
+          description: Deep link — return only this thread (same visibility rules, ignores the status filter).
+          schema: { type: string }
+        - in: query
+          name: page
+          schema: { type: integer, minimum: 1, default: 1 }
+        - in: query
+          name: limit
+          description: Clamped to 1–100.
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
       responses:
         "200":
           description: Threads

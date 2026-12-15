@@ -235,6 +235,8 @@ ok(r.status === 401, "sweep rejects missing cron secret", r.status);
             OR title LIKE 'Missed call from (323) 555-0111%')`,
   );
   await db.query("DELETE FROM conversation_threads WHERE tenant_id=2 AND conversation_id IN (?)", [convs]);
+  // Threads created by this run for the test line (incl. "unknown caller" threads with no From).
+  await db.query("DELETE FROM conversation_threads WHERE tenant_id=2 AND inbox_number=?", [LINE_E164]);
   await db.query("DELETE FROM communications WHERE tenant_id=2 AND (phone_line_id=? OR conversation_id IN (?))", [LINE, convs]);
   await db.query("DELETE FROM voice_webhook_receipts WHERE created_at > NOW() - INTERVAL 1 HOUR");
   await db.query("DELETE FROM phone_line_members WHERE line_id=?", [LINE]);

@@ -34202,9 +34202,19 @@ const handleGetConversationThreads: RequestHandler = async (req, res) => {
       search,
       folder,
       mailbox_id,
+      conversation_id,
     } = req.query;
 
-    const offset = (parseInt(page as string) - 1) * parseInt(limit as string);
+    // Sanitize paging: garbage/negative values used to reach SQL as NaN (500).
+    const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
+    const limitNum = Math.min(100, Math.max(1, parseInt(String(limit), 10) || 20));
+    const offset = (pageNum - 1) * limitNum;
+    // Deep link (?conversation=… in emails/notifications): fetch exactly that
+    // thread with the same visibility rules, regardless of status filter.
+    const focusConversationId =
+      typeof conversation_id === "string" && conversation_id.trim()
+        ? conversation_id.trim().slice(0, 100)
+        : null;
 
     let whereConditions = ["ct.tenant_id = ?"];
     let queryParams: any[] = [MORTGAGE_TENANT_ID];
@@ -34254,7 +34264,10 @@ const handleGetConversationThreads: RequestHandler = async (req, res) => {
       queryParams.push(brokerId, brokerId, brokerId, brokerId);
     }
 
-    if (status !== "all") {
+    if (focusConversationId) {
+      whereConditions.push("ct.conversation_id = ?");
+      queryParams.push(focusConversationId);
+    } else if (status !== "all") {
       whereConditions.push("ct.status = ?");
       queryParams.push(status);
     } else {
@@ -34334,9 +34347,13 @@ const handleGetConversationThreads: RequestHandler = async (req, res) => {
             SELECT 1 FROM clients csrch
             WHERE csrch.id = ct.client_id
               AND CONCAT(csrch.first_name, ' ', csrch.last_name) LIKE ?
-          ))`,
+          )
+          OR (? <> '' AND ct.normalized_client_phone LIKE ?))`,
       );
       const searchTerm = `%${search}%`;
+      // "555-0142", "(310) 555" etc. — match on digits against the normalized phone.
+      const searchDigits = String(search).replace(/\D/g, "");
+      const phoneDigits = searchDigits.length >= 3 ? searchDigits.slice(-10) : "";
       queryParams.push(
         searchTerm,
         searchTerm,
@@ -34344,6 +34361,8 @@ const handleGetConversationThreads: RequestHandler = async (req, res) => {
         searchTerm,
         searchTerm,
         searchTerm,
+        phoneDigits,
+        `%${phoneDigits}%`,
       );
     }
 
@@ -34392,7 +34411,7 @@ const handleGetConversationThreads: RequestHandler = async (req, res) => {
       LEFT JOIN brokers cb ON ct.contact_broker_id = cb.id
       WHERE ${whereClause}
       ORDER BY ct.last_message_at DESC, ct.id DESC
-      LIMIT ${parseInt(limit as string)} OFFSET ${offset}
+      LIMIT ${limitNum} OFFSET ${offset}
     `;
 
     const [threads] = await pool.query<RowDataPacket[]>(
@@ -34412,7 +34431,7 @@ const handleGetConversationThreads: RequestHandler = async (req, res) => {
     );
 
     const total = countResult[0]?.total || 0;
-    const totalPages = Math.ceil(total / parseInt(limit as string));
+    const totalPages = Math.ceil(total / limitNum);
 
     res.json({
       success: true,
@@ -34425,8 +34444,8 @@ const handleGetConversationThreads: RequestHandler = async (req, res) => {
         can_view_client: !!thread.can_view_client,
       })),
       pagination: {
-        page: parseInt(page as string),
-        limit: parseInt(limit as string),
+        page: pageNum,
+        limit: limitNum,
         total,
         totalPages,
       },
@@ -34441,6 +34460,40 @@ const handleGetConversationThreads: RequestHandler = async (req, res) => {
 };
 
 /**
+ * Non-admin conversation visibility — the single source of truth used by the
+ * thread list, message fetch and thread update so a thread a broker can't see
+ * in the list can't be opened or modified by id either.
+ *   a) assigned to the broker
+ *   b) shared inbox: unknown caller AND unassigned
+ *   c) broker owns the linked client (assigned broker or loan co-owner)
+ * Admins bypass this check (callers skip it when isAdminRole()).
+ */
+function conversationVisibleToBrokerSql(alias: string): string {
+  return `(${alias}.broker_id = ?
+    OR (${alias}.client_id IS NULL AND ${alias}.broker_id IS NULL)
+    OR EXISTS (
+      SELECT 1 FROM clients cl_vis
+      WHERE cl_vis.id = ${alias}.client_id
+        AND cl_vis.tenant_id = ${alias}.tenant_id
+        AND (
+          cl_vis.assigned_broker_id = ?
+          OR EXISTS (
+            SELECT 1 FROM loan_applications la_vis
+            WHERE la_vis.client_user_id = ${alias}.client_id
+              AND la_vis.tenant_id = ${alias}.tenant_id
+              AND (la_vis.broker_user_id = ? OR la_vis.partner_broker_id = ?)
+          )
+        )
+    ))`;
+}
+const conversationVisibleToBrokerParams = (brokerId: number) => [
+  brokerId,
+  brokerId,
+  brokerId,
+  brokerId,
+];
+
+/**
  * GET /api/conversations/:conversationId/messages
  * Get messages for a specific conversation
  */
@@ -34452,7 +34505,9 @@ const handleGetConversationMessages: RequestHandler = async (req, res) => {
     const brokerRole = (req as any).brokerRole;
     const isSuperAdmin = isAdminRole(brokerRole);
 
-    const offset = (parseInt(page as string) - 1) * parseInt(limit as string);
+    const pageNum = Math.max(1, parseInt(String(page), 10) || 1);
+    const limitNum = Math.min(500, Math.max(1, parseInt(String(limit), 10) || 50));
+    const offset = (pageNum - 1) * limitNum;
 
     // Verify broker has access to this conversation using the same 3-path
     // ownership model as GET /threads:
@@ -34470,32 +34525,12 @@ const handleGetConversationMessages: RequestHandler = async (req, res) => {
     } else {
       threadCheckSql = `SELECT id FROM conversation_threads ct
        WHERE ct.conversation_id = ? AND ct.tenant_id = ?
-         AND (
-           ct.broker_id = ?
-           OR ct.broker_id IS NULL
-           OR ct.client_id IS NULL
-           OR EXISTS (
-             SELECT 1 FROM clients cl
-             WHERE cl.id = ct.client_id
-               AND cl.tenant_id = ct.tenant_id
-               AND (
-                 cl.assigned_broker_id = ?
-                 OR EXISTS (
-                   SELECT 1 FROM loan_applications la
-                   WHERE la.client_user_id = ct.client_id
-                     AND la.tenant_id = ct.tenant_id
-                     AND (la.broker_user_id = ? OR la.partner_broker_id = ?)
-                 )
-               )
-           )
-         )`;
+         AND ${conversationVisibleToBrokerSql("ct")}`;
       threadCheckParams = [
         conversationId,
         MORTGAGE_TENANT_ID,
-        brokerId,
-        brokerId,
-        brokerId,
-        brokerId];
+        ...conversationVisibleToBrokerParams(brokerId),
+      ];
     }
     const [threadCheck] = await pool.query<RowDataPacket[]>(
       threadCheckSql,
@@ -34522,7 +34557,7 @@ const handleGetConversationMessages: RequestHandler = async (req, res) => {
       LEFT JOIN clients cl ON c.to_user_id = cl.id
       WHERE c.conversation_id = ? AND c.tenant_id = ?
       ORDER BY c.created_at DESC, c.id DESC
-      LIMIT ${parseInt(limit as string)} OFFSET ${offset}`,
+      LIMIT ${limitNum} OFFSET ${offset}`,
       [conversationId, MORTGAGE_TENANT_ID],
     );
 
@@ -34578,24 +34613,26 @@ const handleGetConversationMessages: RequestHandler = async (req, res) => {
     // Server-side mark-as-read: opening a conversation clears its unread badge
     // for everyone (no need for a separate endpoint or client retry).
     if (threadInfo[0] && (threadInfo[0].unread_count ?? 0) > 0) {
-      pool
-        .query(
+      // Awaited: Vercel may freeze the function after the response is sent,
+      // which silently dropped fire-and-forget resets (badge came back).
+      try {
+        await pool.query(
           `UPDATE conversation_threads SET unread_count = 0, updated_at = NOW()
            WHERE conversation_id = ? AND tenant_id = ?`,
           [conversationId, MORTGAGE_TENANT_ID],
-        )
-        .then(() =>
-          publishToAbly("conversations:all", "thread-read", {
-            conversationId,
-          }).catch(() => undefined),
-        )
-        .catch((e) => console.warn("⚠️ Failed to reset unread_count:", e));
+        );
+        await publishToAbly("conversations:all", "thread-read", {
+          conversationId,
+        }).catch(() => undefined);
+      } catch (e) {
+        console.warn("⚠️ Failed to reset unread_count:", e);
+      }
       // Reflect the reset in the response so the client UI matches the DB.
       threadInfo[0].unread_count = 0;
     }
 
     const total = countResult[0]?.total || 0;
-    const totalPages = Math.ceil(total / parseInt(limit as string));
+    const totalPages = Math.ceil(total / limitNum);
 
     res.json({
       success: true,
@@ -34643,8 +34680,8 @@ const handleGetConversationMessages: RequestHandler = async (req, res) => {
         })(),
       },
       pagination: {
-        page: parseInt(page as string),
-        limit: parseInt(limit as string),
+        page: pageNum,
+        limit: limitNum,
         total,
         totalPages,
       },
@@ -35921,32 +35958,12 @@ const handleUpdateConversation: RequestHandler = async (req, res) => {
     } else {
       threadCheckSql = `SELECT id FROM conversation_threads ct
        WHERE ct.conversation_id = ? AND ct.tenant_id = ?
-         AND (
-           ct.broker_id = ?
-           OR ct.broker_id IS NULL
-           OR ct.client_id IS NULL
-           OR EXISTS (
-             SELECT 1 FROM clients cl
-             WHERE cl.id = ct.client_id
-               AND cl.tenant_id = ct.tenant_id
-               AND (
-                 cl.assigned_broker_id = ?
-                 OR EXISTS (
-                   SELECT 1 FROM loan_applications la
-                   WHERE la.client_user_id = ct.client_id
-                     AND la.tenant_id = ct.tenant_id
-                     AND (la.broker_user_id = ? OR la.partner_broker_id = ?)
-                 )
-               )
-           )
-         )`;
+         AND ${conversationVisibleToBrokerSql("ct")}`;
       threadCheckParams = [
         conversationId,
         MORTGAGE_TENANT_ID,
-        brokerId,
-        brokerId,
-        brokerId,
-        brokerId];
+        ...conversationVisibleToBrokerParams(brokerId),
+      ];
     }
     const [threadCheck] = await pool.query<RowDataPacket[]>(
       threadCheckSql,
@@ -38484,12 +38501,16 @@ async function getOrCreateTwimlAppSid(): Promise<string | null> {
   if (!twilioClient) return null;
 
   const voiceUrl = `${getVoiceBaseUrl()}/api/voice/twiml`;
+  // The TwiML App is shared by every environment using these credentials.
+  // Only production may repoint it — a local/preview server (or an ngrok URL)
+  // must never hijack outbound calling for the live site.
+  const mayRepointApp = process.env.VERCEL_ENV === "production";
 
   // If we have a SID from env and haven't verified this process run yet, verify now
   if (cachedTwimlAppSid && !twimlAppVerified) {
     try {
       const app = await twilioClient.applications(cachedTwimlAppSid).fetch();
-      if (app.voiceUrl !== voiceUrl) {
+      if (app.voiceUrl !== voiceUrl && (mayRepointApp || !app.voiceUrl)) {
         await twilioClient.applications(cachedTwimlAppSid).update({
           voiceUrl,
           voiceMethod: "POST",
@@ -38522,7 +38543,7 @@ async function getOrCreateTwimlAppSid(): Promise<string | null> {
     if (apps.length > 0) {
       const existing = apps[0];
       // Always ensure the voiceUrl is correct — update if stale
-      if (existing.voiceUrl !== voiceUrl) {
+      if (existing.voiceUrl !== voiceUrl && (mayRepointApp || !existing.voiceUrl)) {
         await twilioClient.applications(existing.sid).update({
           voiceUrl,
           voiceMethod: "POST",
@@ -40502,7 +40523,9 @@ const handleGetRecording: RequestHandler = async (req, res) => {
       console.error(
         `[handleGetRecording] Twilio returned ${upstream.status} for ${recordingUrl}`,
       );
-      return res.status(upstream.status).json({
+      // Never pass Twilio's 401/403 through: the browser would read it as an
+      // expired CRM session. Upstream auth/availability problems are a 502.
+      return res.status(upstream.status === 404 ? 404 : 502).json({
         success: false,
         error: "Failed to fetch recording from Twilio",
       });

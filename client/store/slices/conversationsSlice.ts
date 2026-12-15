@@ -26,6 +26,8 @@ import type {
 interface ConversationsState {
   // Thread management
   threads: ConversationThread[];
+  /** requestId of the newest fetchConversationThreads — older responses are dropped. */
+  latestThreadsRequestId: string | null;
   currentThread: ConversationThread | null;
   messages: Communication[];
   templates: ConversationTemplate[];
@@ -138,6 +140,7 @@ const initialState: ConversationsState = {
 
   error: null,
   isDeletingMessageId: null,
+  latestThreadsRequestId: null,
 };
 
 // Async thunks
@@ -165,7 +168,35 @@ export const fetchConversationThreads = createAsyncThunk(
       return data;
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message || "Failed to fetch conversation threads",
+        error.response?.data?.error || error.response?.data?.message || "Failed to fetch conversation threads",
+      );
+    }
+  },
+);
+
+/**
+ * Fetch one thread by id (deep links like /admin/conversations?conversation=…).
+ * Same visibility rules as the list; ignores the status filter so closed
+ * threads open too. Resolves to null when not found / not visible.
+ */
+export const fetchConversationThreadById = createAsyncThunk(
+  "conversations/fetchThreadById",
+  async (conversationId: string, { getState, rejectWithValue }) => {
+    try {
+      const { sessionToken } = (getState() as RootState).brokerAuth;
+      const { data } = await axios.get<GetConversationThreadsResponse>(
+        "/api/conversations/threads",
+        {
+          headers: { Authorization: `Bearer ${sessionToken}` },
+          params: { conversation_id: conversationId, limit: 1 },
+        },
+      );
+      return data.threads?.[0] ?? null;
+    } catch (error: any) {
+      return rejectWithValue(
+        error.response?.data?.error ||
+          error.response?.data?.message ||
+          "Failed to open conversation",
       );
     }
   },
@@ -201,7 +232,7 @@ export const fetchConversationMessages = createAsyncThunk(
       return { ...data, _requestedConversationId: conversationId };
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message ||
+        error.response?.data?.error || error.response?.data?.message ||
           "Failed to fetch conversation messages",
       );
     }
@@ -231,7 +262,7 @@ export const sendMessage = createAsyncThunk(
       };
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message || "Failed to send message",
+        error.response?.data?.error || error.response?.data?.message || "Failed to send message",
       );
     }
   },
@@ -255,7 +286,7 @@ export const deleteMessage = createAsyncThunk(
       return { conversationId, messageId };
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message || "Failed to delete message",
+        error.response?.data?.error || error.response?.data?.message || "Failed to delete message",
       );
     }
   },
@@ -285,7 +316,7 @@ export const updateConversation = createAsyncThunk(
       return data;
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message || "Failed to update conversation",
+        error.response?.data?.error || error.response?.data?.message || "Failed to update conversation",
       );
     }
   },
@@ -302,7 +333,7 @@ export const deleteConversation = createAsyncThunk(
       return conversationId;
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message || "Failed to delete conversation",
+        error.response?.data?.error || error.response?.data?.message || "Failed to delete conversation",
       );
     }
   },
@@ -323,7 +354,7 @@ export const fetchConversationTemplates = createAsyncThunk(
       return data.templates;
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message ||
+        error.response?.data?.error || error.response?.data?.message ||
           "Failed to fetch conversation templates",
       );
     }
@@ -344,7 +375,7 @@ export const fetchConversationStats = createAsyncThunk(
       return data.stats;
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message || "Failed to fetch conversation stats",
+        error.response?.data?.error || error.response?.data?.message || "Failed to fetch conversation stats",
       );
     }
   },
@@ -368,7 +399,7 @@ export const fetchCallHistory = createAsyncThunk(
       return data;
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message || "Failed to fetch call history",
+        error.response?.data?.error || error.response?.data?.message || "Failed to fetch call history",
       );
     }
   },
@@ -388,7 +419,7 @@ export const fetchConversationMailboxes = createAsyncThunk(
       return data.mailboxes;
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message ||
+        error.response?.data?.error || error.response?.data?.message ||
           "Failed to fetch conversation mailboxes",
       );
     }
@@ -426,7 +457,7 @@ export const connectOffice365Mailbox = createAsyncThunk(
       return data;
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message || "Failed to start Office365 connection",
+        error.response?.data?.error || error.response?.data?.message || "Failed to start Office365 connection",
       );
     }
   },
@@ -443,7 +474,7 @@ export const disconnectConversationMailbox = createAsyncThunk(
       return { mailboxId };
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message || "Failed to disconnect mailbox",
+        error.response?.data?.error || error.response?.data?.message || "Failed to disconnect mailbox",
       );
     }
   },
@@ -462,7 +493,7 @@ export const syncConversationMailbox = createAsyncThunk(
       return data;
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message || "Failed to sync mailbox",
+        error.response?.data?.error || error.response?.data?.message || "Failed to sync mailbox",
       );
     }
   },
@@ -492,7 +523,7 @@ export const assignConversationMailbox = createAsyncThunk(
       return { ...data, assigned_broker_id, is_default, mailboxId };
     } catch (error: any) {
       return rejectWithValue(
-        error.response?.data?.message || "Failed to assign mailbox",
+        error.response?.data?.error || error.response?.data?.message || "Failed to assign mailbox",
       );
     }
   },
@@ -790,11 +821,15 @@ const conversationsSlice = createSlice({
   extraReducers: (builder) => {
     // Fetch conversation threads
     builder
-      .addCase(fetchConversationThreads.pending, (state) => {
+      .addCase(fetchConversationThreads.pending, (state, action) => {
         state.isLoadingThreads = true;
+        state.latestThreadsRequestId = action.meta.requestId;
         state.error = null;
       })
       .addCase(fetchConversationThreads.fulfilled, (state, action) => {
+        // Search fires per keystroke: never let an older (slower) response
+        // overwrite the results of a newer query.
+        if (action.meta.requestId !== state.latestThreadsRequestId) return;
         state.isLoadingThreads = false;
         state.threads = action.payload.threads;
         state.threadsPagination = action.payload.pagination;
@@ -808,9 +843,18 @@ const conversationsSlice = createSlice({
         }
       })
       .addCase(fetchConversationThreads.rejected, (state, action) => {
+        if (action.meta.requestId !== state.latestThreadsRequestId) return;
         state.isLoadingThreads = false;
         state.error = action.payload as string;
       });
+
+    builder.addCase(fetchConversationThreadById.fulfilled, (state, action) => {
+      const t = action.payload;
+      if (!t) return;
+      const i = state.threads.findIndex((x) => x.conversation_id === t.conversation_id);
+      if (i >= 0) state.threads[i] = t;
+      else state.threads.unshift(t);
+    });
 
     // Fetch conversation messages
     builder
