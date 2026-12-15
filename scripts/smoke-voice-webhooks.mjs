@@ -220,7 +220,11 @@ ok(up.status === 400, "spoofed audio file rejected", up.status);
 
 console.log("12. sweep");
 r = await fetch(`${BASE}/api/cron/voice-sweep`, { headers: { Authorization: `Bearer ${env.CRON_SECRET}` } }).then(async (x) => ({ status: x.status, json: await x.json() }));
-ok(r.status === 200, `sweep responded ${r.status} ${JSON.stringify(r.json)}`);
+ok(r.status === 200 && typeof r.json.idle === "boolean", `sweep responded ${r.status} ${JSON.stringify(r.json)}`);
+r = await fetch(`${BASE}/api/cron/voice-sweep?force=1`, { headers: { Authorization: `Bearer ${env.CRON_SECRET}` } }).then(async (x) => ({ status: x.status, json: await x.json() }));
+ok(r.status === 200 && r.json.idle === false, `forced sweep ran all steps ${JSON.stringify(r.json)}`);
+r = await fetch(`${BASE}/api/cron/voice-sweep`).then((x) => ({ status: x.status }));
+ok(r.status === 401, "sweep rejects missing cron secret", r.status);
 
 } finally {
   // ── cleanup: everything this run created ──

@@ -8,6 +8,12 @@
       "maxDuration": 60
     }
   },
+  "crons": [
+    {
+      "path": "/api/cron/voice-sweep",
+      "schedule": "7 * * * *"
+    }
+  ],
   "routes": [
     {
       "src": "/api/(.*)",

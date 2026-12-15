@@ -3086,14 +3086,19 @@ paths:
   /cron/voice-sweep:
     get:
       tags: [Voice]
-      summary: Voice maintenance sweep (CRON_SECRET) — run every 5 minutes
+      summary: Voice maintenance sweep (CRON_SECRET) — Vercel cron, hourly at :07
       description: |
+        Backstop for lost webhooks. One indexed probe query short-circuits idle runs
+        (`idle: true`); Twilio is only queried when a recent voicemail call has no stored
+        recording, and receipt pruning runs once a day (10:xx UTC). `?force=1` runs every step.
         Finishes stuck transcripts (gives up after 20 min), sends voicemail alerts that never went out,
         imports <Record> recordings from the last 24 h that Twilio has but the DB doesn't (lost webhooks),
         and prunes webhook receipts older than 30 days.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - { in: query, name: force, required: false, schema: { type: string, enum: ["1"] } }
       responses:
-        "200": { description: "{ success, finished, gaveUp, alerted, recovered, pruned }" }
+        "200": { description: "{ success, idle, finished, gaveUp, alerted, recovered, pruned }" }
         "401": { description: Bad cron secret }
     post:
       tags: [Voice]

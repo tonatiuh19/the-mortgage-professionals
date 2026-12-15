@@ -37682,10 +37682,59 @@ async function ingestVoicemailRecording(params: {
  * Sweep (cron + manual): finish stuck transcripts, send alerts that never went
  * out, import voicemail recordings whose webhook was lost, prune receipts.
  */
-async function runVoiceSweep(): Promise<Record<string, number>> {
-  const stats = { finished: 0, gaveUp: 0, alerted: 0, recovered: 0, pruned: 0 };
+/**
+ * Voice backstop sweep (Vercel cron, hourly). Webhooks do the real work; this
+ * only repairs what a lost webhook left behind, so it is built to be nearly
+ * free when idle: one indexed probe query decides which (if any) of the
+ * steps below run, and Twilio is only called when a recent voicemail call has
+ * no stored recording.
+ */
+async function runVoiceSweep(
+  opts: { force?: boolean } = {},
+): Promise<Record<string, number | boolean>> {
+  const stats = {
+    finished: 0,
+    gaveUp: 0,
+    alerted: 0,
+    recovered: 0,
+    pruned: 0,
+    idle: false,
+  };
+  const [probeRows] = await pool.query<RowDataPacket[]>(
+    `SELECT
+       EXISTS(SELECT 1 FROM communications
+              WHERE tenant_id = ? AND transcript_status = 'pending'
+                AND created_at < (NOW() - INTERVAL 90 SECOND)
+                AND created_at > (NOW() - INTERVAL 3 DAY)
+                AND is_voicemail = 1) AS has_pending,
+       EXISTS(SELECT 1 FROM communications
+              WHERE tenant_id = ? AND is_voicemail = 1 AND voicemail_notified_at IS NULL
+                AND created_at < (NOW() - INTERVAL 5 MINUTE)
+                AND created_at > (NOW() - INTERVAL 3 DAY)) AS has_unsent,
+       EXISTS(SELECT 1 FROM communications c
+              WHERE c.tenant_id = ? AND c.communication_type = 'call'
+                AND c.direction = 'inbound' AND c.phone_line_id IS NOT NULL
+                AND c.call_status IN ('voicemail', 'after_hours')
+                AND c.created_at > (NOW() - INTERVAL 25 HOUR)
+                AND c.external_id IS NOT NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM communications v
+                  WHERE v.tenant_id = c.tenant_id AND v.external_id = c.external_id
+                    AND v.is_voicemail = 1 AND v.recording_sid IS NOT NULL)) AS has_orphan_call`,
+    [MORTGAGE_TENANT_ID, MORTGAGE_TENANT_ID, MORTGAGE_TENANT_ID],
+  );
+  const probe: RowDataPacket | undefined = probeRows[0];
+  const hasPending = Number(probe?.has_pending) === 1;
+  const hasUnsent = Number(probe?.has_unsent) === 1;
+  const hasOrphanCall = opts.force || Number(probe?.has_orphan_call) === 1;
+  // Receipts table is tiny; prune once a day (the 10:xx UTC run) or on force.
+  const pruneNow = opts.force || new Date().getUTCHours() === 10;
+  if (!hasPending && !hasUnsent && !hasOrphanCall && !pruneNow) {
+    stats.idle = true;
+    return stats;
+  }
   // 1) transcripts pending > 90s
-  const [pending] = await pool.query<RowDataPacket[]>(
+  const [pending] = !hasPending ? [[] as RowDataPacket[]] : await pool.query<RowDataPacket[]>(
     `SELECT id, created_at FROM communications
      WHERE tenant_id = ? AND is_voicemail = 1 AND transcript_status = 'pending'
        AND created_at < (NOW() - INTERVAL 90 SECOND)
@@ -37704,7 +37753,7 @@ async function runVoiceSweep(): Promise<Record<string, number>> {
     }
   }
   // 2) alerts never sent (> 5 min old, transcript not pending)
-  const [unsent] = await pool.query<RowDataPacket[]>(
+  const [unsent] = !hasUnsent ? [[] as RowDataPacket[]] : await pool.query<RowDataPacket[]>(
     `SELECT id FROM communications
      WHERE tenant_id = ? AND is_voicemail = 1 AND voicemail_notified_at IS NULL
        AND (transcript_status IS NULL OR transcript_status <> 'pending'
@@ -37718,8 +37767,9 @@ async function runVoiceSweep(): Promise<Record<string, number>> {
     await sendVoicemailAlerts(Number(u.id));
     stats.alerted++;
   }
-  // 3) recover <Record> recordings Twilio has but we never stored (last 24h)
-  if (twilioClient) {
+  // 3) recover <Record> recordings Twilio has but we never stored (last 24h).
+  //    Only touches the Twilio API when a recent voicemail call has no recording.
+  if (twilioClient && hasOrphanCall) {
     try {
       const lines = await pool.query<RowDataPacket[]>(
         `SELECT id, e164 FROM phone_lines WHERE tenant_id = ? AND removed_at IS NULL`,
@@ -37760,11 +37810,13 @@ async function runVoiceSweep(): Promise<Record<string, number>> {
       console.warn("[voice-sweep] reconcile failed:", (e as any)?.message);
     }
   }
-  // 4) prune idempotency receipts
-  const [pr] = await pool.query<any>(
-    `DELETE FROM voice_webhook_receipts WHERE created_at < (NOW() - INTERVAL 30 DAY) LIMIT 1000`,
-  );
-  stats.pruned = Number(pr?.affectedRows || 0);
+  // 4) prune idempotency receipts (daily)
+  if (pruneNow) {
+    const [pr] = await pool.query<any>(
+      `DELETE FROM voice_webhook_receipts WHERE created_at < (NOW() - INTERVAL 30 DAY) LIMIT 1000`,
+    );
+    stats.pruned = Number(pr?.affectedRows || 0);
+  }
   return stats;
 }
 
@@ -38376,11 +38428,12 @@ const handleVoiceFallback: RequestHandler = (req, res) => {
   return res.send(twiml.toString());
 };
 
-/** GET|POST /api/cron/voice-sweep (CRON_SECRET) — run every 5 minutes. */
+/** GET|POST /api/cron/voice-sweep (CRON_SECRET) — Vercel cron, hourly (vercel.json). ?force=1 runs every step. */
 const handleVoiceSweepCron: RequestHandler = async (req, res) => {
   if (!isAuthorizedCron(req)) return res.status(401).json({ success: false, error: "Unauthorized" });
   try {
-    const stats = await runVoiceSweep();
+    const force = String(req.query.force || "") === "1";
+    const stats = await runVoiceSweep({ force });
     return res.json({ success: true, ...stats });
   } catch (err) {
     console.error("[voice-sweep] Error:", err);
