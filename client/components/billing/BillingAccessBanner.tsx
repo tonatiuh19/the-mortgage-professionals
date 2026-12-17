@@ -194,9 +194,9 @@ export function BillingAccessBanner({
             {access.level === "subscription_grace" ? (
               <p className="text-xs text-muted-foreground">
                 {isOnboardingGrace
-                  ? "3-day onboarding grace · full access until it ends"
+                  ? "Onboarding grace · full access until it ends"
                   : isPaymentGrace
-                    ? "3-day payment grace · renew before restrictions apply"
+                    ? "Payment grace · renew before restrictions apply"
                     : "Grace period active"}
                 {config?.billingQuotaMode === "off"
                   ? " · quota enforcement is still off"
