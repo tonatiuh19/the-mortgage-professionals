@@ -70,6 +70,10 @@ interface BillingState {
   topUpOptions: BillingTopUpChannelOption[];
   paymentIntent: PaymentIntentState | null;
   subscriptionSetup: SubscriptionSetupState | null;
+  /** No open checkout exists; the owner must click "Start subscription". */
+  subscriptionNeedsStart: boolean;
+  /** Payment accepted but still settling; the webhook will activate the plan. */
+  subscriptionPending: boolean;
   savedPaymentMethod: BillingSavedPaymentMethod | null;
   paymentMethodSetup: PaymentMethodSetupState | null;
   refreshedAt: string | null;
@@ -121,6 +125,8 @@ const initialState: BillingState = {
   topUpOptions: [],
   paymentIntent: null,
   subscriptionSetup: null,
+  subscriptionNeedsStart: false,
+  subscriptionPending: false,
   savedPaymentMethod: null,
   paymentMethodSetup: null,
   refreshedAt: null,
@@ -409,21 +415,31 @@ export const payOverdueInvoice = createAsyncThunk(
 
 export const createStripeSubscriptionSetup = createAsyncThunk(
   "billing/createStripeSubscriptionSetup",
-  async (forceNew: boolean | undefined, { getState, rejectWithValue }) => {
+  async (
+    options: { forceNew?: boolean; resumeOnly?: boolean } | undefined,
+    { getState, rejectWithValue },
+  ) => {
     try {
+      const body: { force_new?: boolean; resume_only?: boolean } = {};
+      if (options?.forceNew) body.force_new = true;
+      if (options?.resumeOnly) body.resume_only = true;
       const { data } = await axios.post<BillingStripeSubscriptionSetupResponse>(
         "/api/billing/stripe/subscription-setup",
-        forceNew ? { force_new: true } : {},
+        body,
         { headers: authHeaders(getState) },
       );
       if (data.already_active) {
         return { alreadyActive: true as const };
+      }
+      if (data.needs_start) {
+        return { alreadyActive: false as const, needsStart: true as const };
       }
       if (!data.client_secret || !data.subscription_id) {
         return rejectWithValue(data.error ?? "Failed to prepare subscription");
       }
       return {
         alreadyActive: false as const,
+        needsStart: false as const,
         clientSecret: data.client_secret,
         subscriptionId: data.subscription_id,
         stripeStatus: data.stripe_status ?? "incomplete",
@@ -447,11 +463,17 @@ export const createStripeSubscriptionSetup = createAsyncThunk(
 
 export const confirmStripeSubscription = createAsyncThunk(
   "billing/confirmStripeSubscription",
-  async (subscriptionId: string, { getState, rejectWithValue }) => {
+  async (
+    args: { subscriptionId?: string; paymentStatus?: string },
+    { getState, rejectWithValue },
+  ) => {
     try {
       const { data } = await axios.post<BillingStripeConfirmSubscriptionResponse>(
         "/api/billing/stripe/confirm-subscription",
-        { subscription_id: subscriptionId },
+        {
+          ...(args.subscriptionId ? { subscription_id: args.subscriptionId } : {}),
+          ...(args.paymentStatus ? { payment_status: args.paymentStatus } : {}),
+        },
         { headers: authHeaders(getState) },
       );
       return data;
@@ -768,12 +790,18 @@ const billingSlice = createSlice({
       })
       .addCase(createStripeSubscriptionSetup.fulfilled, (state, action) => {
         state.isSubscriptionSetupLoading = false;
+        state.subscriptionNeedsStart = false;
         if (action.payload.alreadyActive) {
           state.subscriptionSetup = null;
           if (state.config) {
             state.config.stripeSubscriptionActive = true;
             state.config.stripeSubscriptionLinked = true;
           }
+          return;
+        }
+        if (action.payload.needsStart) {
+          state.subscriptionSetup = null;
+          state.subscriptionNeedsStart = true;
           return;
         }
         state.subscriptionSetup = {
@@ -842,6 +870,12 @@ const billingSlice = createSlice({
       .addCase(confirmStripeSubscription.fulfilled, (state, action) => {
         state.isConfirmingSubscription = false;
         state.subscriptionSetup = null;
+        if (action.payload.pending) {
+          // Settling: keep the plan inactive until Stripe confirms via webhook.
+          state.subscriptionPending = true;
+          return;
+        }
+        state.subscriptionPending = false;
         if (state.config) {
           if (action.payload.subscription) {
             state.config.subscription = action.payload.subscription;

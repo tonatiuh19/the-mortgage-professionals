@@ -3404,6 +3404,8 @@ export interface BillingStripeSubscriptionSetupResponse {
   subscription_id?: string;
   stripe_status?: string;
   already_active?: boolean;
+  /** resume_only request and no open attempt to resume: show "Start subscription". */
+  needs_start?: boolean;
   error?: string;
   /** 409: renewal unpaid — pay this invoice instead of subscribing again. */
   overdue?: BillingOverdueInvoice;
@@ -3468,7 +3470,9 @@ export interface PayBillingOverdueResponse {
 export interface BillingStripeConfirmSubscriptionResponse {
   success: boolean;
   stripe_status: string;
-  subscription: BillingSubscriptionSnapshot | null;
+  /** Payment is still settling (HTTP 202); the webhook activates the plan. */
+  pending?: boolean;
+  subscription?: BillingSubscriptionSnapshot | null;
   payment_method?: BillingSavedPaymentMethod | null;
   receipt_email?: {
     sent: boolean;

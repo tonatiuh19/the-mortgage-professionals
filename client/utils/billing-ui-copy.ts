@@ -39,11 +39,11 @@ export function formatQuotaModeLabel(
     case "shadow":
       return "Monitoring";
     case "warn":
-      return "Active";
+      return "Warnings only";
     case "enforce":
       return "Enforced";
     default:
-      return "Active";
+      return "Warnings only";
   }
 }
 

@@ -307,6 +307,17 @@ const RESEND_FROM =
   process.env.SMTP_FROM ||
   "The Mortgage Professionals <no-reply@themortgageprofessionals.net>";
 
+/**
+ * Local test runs: EMAIL_DRY_RUN=true logs instead of sending (all providers).
+ * Ignored in Vercel production so a stray env var can never silence real email.
+ */
+function isEmailDryRun(): boolean {
+  return (
+    process.env.EMAIL_DRY_RUN === "true" &&
+    process.env.VERCEL_ENV !== "production"
+  );
+}
+
 async function sendViaResend(options: {
   from?: string;
   to: string;
@@ -321,6 +332,10 @@ async function sendViaResend(options: {
     contentType?: string;
   }>;
 }): Promise<{ messageId?: string }> {
+  if (isEmailDryRun()) {
+    console.log(`📧 [dry-run] "${options.subject}" to ${options.to} not sent`);
+    return { messageId: `dry-run-${Date.now()}` };
+  }
   if (!resendClient) {
     throw new Error("Email not configured (missing RESEND_API_KEY)");
   }
@@ -789,6 +804,10 @@ async function sendEmailMessageViaOffice365(options: {
   error?: string;
   provider_response?: any;
 }> {
+  if (isEmailDryRun()) {
+    console.log(`📧 [dry-run] O365 "${options.subject}" to ${options.to} not sent`);
+    return { success: true, external_id: `dry-run-${Date.now()}` };
+  }
   try {
     const [rows] = await pool.query<ConversationMailboxRow[]>(
       `SELECT * FROM conversation_email_mailboxes
@@ -24117,15 +24136,17 @@ function computeBillingAccessState(
       break;
     case "subscription_restricted":
       headline = "Billing action required";
-      detail =
-        graceKind === "onboarding" || input.onboardingStartedAt
+      detail = !blocksEnforcement
+        ? "Grace period ended. Enforcement is off, so nothing is blocked yet — subscribe to keep your account in good standing."
+        : graceKind === "onboarding" || input.onboardingStartedAt
           ? "Grace period ended. Subscribe to restore outbound SMS, email, broadcasts, and other metered features."
           : "Grace period ended. Cost-generating features are paused until your platform payment is resolved.";
       break;
     case "subscription_suspended":
       headline = "Account suspended";
-      detail =
-        "Resolve platform billing to restore full access. Read-only mode is active for your team.";
+      detail = blocksEnforcement
+        ? "Resolve platform billing to restore full access. Read-only mode is active for your team."
+        : "No active platform subscription. Enforcement is off, so your team isn't blocked yet — subscribe to keep your account in good standing.";
       stillWorks.push("Billing & top-up page remains available");
       break;
     default:
@@ -28273,11 +28294,33 @@ async function loadStripe(): Promise<StripeClient | null> {
   }
 }
 
+// The Stripe account is shared with other sites running similar code, so every
+// object we create is tagged and webhooks ignore metadata without this tag.
+const BILLING_APP_ID = "tmp-crm";
+
+/** True when a Stripe object was created by this app for this tenant. */
+function stripeObjectBelongsToTenant(
+  obj: { metadata?: Record<string, string> | null; customer?: unknown },
+  tenantId: number,
+  tenantCustomerId: string | null | undefined,
+): boolean {
+  const metadata = obj.metadata ?? {};
+  if (Number(metadata.tenant_id ?? 0) !== tenantId) return false;
+  if (metadata.app === BILLING_APP_ID) return true;
+  // Objects created before the app tag existed: require our own customer.
+  const customerId =
+    typeof obj.customer === "string"
+      ? obj.customer
+      : (obj.customer as { id?: string } | null)?.id ?? null;
+  return Boolean(tenantCustomerId && customerId === tenantCustomerId);
+}
+
 function packMetadata(tenantId: number, packId: string) {
   const pack = TOP_UP_PACKS[packId];
   if (!pack) return null;
   return {
     tenant_id: String(tenantId),
+    app: BILLING_APP_ID,
     pack_id: packId,
     quote_key: `${pack.dimension}:${pack.units}`,
     dimension: pack.dimension,
@@ -28290,6 +28333,7 @@ function packMetadata(tenantId: number, packId: string) {
 function quoteMetadata(tenantId: number, quote: TopUpQuote) {
   return {
     tenant_id: String(tenantId),
+    app: BILLING_APP_ID,
     pack_id: quote.tierId,
     quote_key: quote.quoteKey,
     dimension: quote.dimension,
@@ -28373,7 +28417,7 @@ async function getOrCreateStripeCustomer(
 
   const customer = await stripe.customers.create({
     email,
-    metadata: { tenant_id: String(tenantId) },
+    metadata: { tenant_id: String(tenantId), app: BILLING_APP_ID },
   });
   await pool.query(
     `UPDATE tenant_subscription SET stripe_customer_id = ?, updated_at = UTC_TIMESTAMP() WHERE tenant_id = ?`,
@@ -28392,7 +28436,10 @@ async function fulfillFromMetadata(
   recipientEmail?: string,
 ): Promise<{ granted: boolean; alreadyFulfilled: boolean }> {
   // Webhooks arrive from a shared Stripe account, so they must name this tenant.
-  if (source === "webhook" && !metadata.tenant_id) {
+  if (
+    source === "webhook" &&
+    (!metadata.tenant_id || metadata.app !== BILLING_APP_ID)
+  ) {
     return { granted: false, alreadyFulfilled: false };
   }
   const tid = Number(metadata.tenant_id ?? defaultTenantId);
@@ -28464,6 +28511,8 @@ async function resolveTenantIdFromStripeObject(
   }
 
   const metadata = (obj.metadata ?? {}) as Record<string, string>;
+  // Only trust metadata we wrote ourselves; other sites share this Stripe account.
+  if (metadata.app !== BILLING_APP_ID) return null;
   const metaTid = Number(metadata.tenant_id ?? 0);
   if (metaTid > 0) return metaTid;
 
@@ -28682,7 +28731,11 @@ async function processStripeWebhookEvent(
   if (event.type === "invoice.payment_failed") {
     const invoice = event.data.object;
     const tid = await resolveTenantIdFromStripeObject(pool, invoice);
-    if (tid) {
+    // A declined first checkout invoice is not a missed renewal: the
+    // subscription stays "incomplete" and the owner can simply retry.
+    if (tid && invoice.billing_reason === "subscription_create") {
+      console.warn("Stripe invoice.payment_failed: first checkout declined, not marking past due");
+    } else if (tid) {
       const graceDays = await getGraceDays(pool, tid);
       await markSubscriptionPastDue(pool, tid, graceDays);
       const [subRows] = await pool.query<RowDataPacket[]>(
@@ -29414,17 +29467,21 @@ function registerStripeBillingRoutes(
           typeof intent.payment_method === "string"
             ? intent.payment_method
             : (intent.payment_method as { id?: string } | null)?.id;
-        if (pmId && billingRow.stripeCustomerId) {
-          await applyDefaultPaymentMethod(pool, stripe, tenantId, pmId);
-        }
-
         const metadata = intent.metadata ?? {};
-        const tid = Number(metadata.tenant_id ?? tenantId);
-        if (tid !== tenantId) {
+        if (
+          !stripeObjectBelongsToTenant(
+            intent as { metadata?: Record<string, string>; customer?: unknown },
+            tenantId,
+            billingRow.stripeCustomerId,
+          )
+        ) {
           return res.status(403).json({
             success: false,
             error: "Payment does not belong to this tenant",
           });
+        }
+        if (pmId && billingRow.stripeCustomerId) {
+          await applyDefaultPaymentMethod(pool, stripe, tenantId, pmId);
         }
 
         const broker = (
@@ -29638,7 +29695,7 @@ function registerStripeBillingRoutes(
         const setupIntent = await stripe.setupIntents.create({
           customer: customerId,
           payment_method_types: ["card"],
-          metadata: { tenant_id: String(tenantId) },
+          metadata: { tenant_id: String(tenantId), app: BILLING_APP_ID },
           usage: "off_session",
         });
 
@@ -29789,6 +29846,14 @@ function registerStripeBillingRoutes(
           });
         }
 
+        // Page load with nothing to resume: don't even create a Stripe customer.
+        if (
+          (req.body as { resume_only?: boolean }).resume_only &&
+          !(await loadTenantStripeBilling(pool, tenantId)).stripeSubscriptionId
+        ) {
+          return res.json({ success: true, needs_start: true });
+        }
+
         const customerId = await getOrCreateStripeCustomer(
           pool,
           stripe,
@@ -29825,6 +29890,12 @@ function registerStripeBillingRoutes(
         }
 
         const billing = await loadTenantStripeBilling(pool, tenantId);
+        // resume_only: page load. Reuse an unpaid attempt that's still open,
+        // but never create a new $350 subscription just because someone opened
+        // Billing (that left an expired attempt behind on every visit).
+        const resumeOnly = Boolean(
+          (req.body as { resume_only?: boolean }).resume_only,
+        );
         const forceNew = Boolean(
           (req.body as { force_new?: boolean }).force_new,
         );
@@ -29945,13 +30016,16 @@ function registerStripeBillingRoutes(
           });
         }
 
+        if (resumeOnly) {
+          return res.json({ success: true, needs_start: true });
+        }
         const subscription = await stripe.subscriptions.create({
           customer: customerId,
           items: [{ price: priceId }],
           payment_behavior: "default_incomplete",
           payment_settings: { save_default_payment_method: "on_subscription" },
           expand: [...SUBSCRIPTION_PAYMENT_EXPAND],
-          metadata: { tenant_id: String(tenantId) },
+          metadata: { tenant_id: String(tenantId), app: BILLING_APP_ID },
         });
 
         const subscriptionId = String(subscription.id ?? "");
@@ -30004,8 +30078,12 @@ function registerStripeBillingRoutes(
           });
         }
 
+        const subscriptionBilling = await loadTenantStripeBilling(pool, tenantId);
+        // Fall back to the tenant's own subscription (e.g. after a 3DS redirect).
         const subscriptionId = String(
-          (req.body as { subscription_id?: string }).subscription_id ?? "",
+          (req.body as { subscription_id?: string }).subscription_id ||
+            subscriptionBilling.stripeSubscriptionId ||
+            "",
         );
         if (!subscriptionId) {
           return res.status(400).json({
@@ -30017,12 +30095,16 @@ function registerStripeBillingRoutes(
         let subscription = await stripe.subscriptions.retrieve(subscriptionId, {
           expand: ["latest_invoice", "default_payment_method"],
         });
-        const metadata = (subscription.metadata ?? {}) as Record<
-          string,
-          string
-        >;
-        const tid = Number(metadata.tenant_id ?? tenantId);
-        if (tid !== tenantId) {
+        if (
+          !stripeObjectBelongsToTenant(
+            subscription as unknown as {
+              metadata?: Record<string, string>;
+              customer?: unknown;
+            },
+            tenantId,
+            subscriptionBilling.stripeCustomerId,
+          )
+        ) {
           return res.status(403).json({
             success: false,
             error: "Subscription does not belong to this tenant",
@@ -30038,13 +30120,35 @@ function registerStripeBillingRoutes(
           stripeStatus = String(subscription.status ?? "");
         }
         if (stripeStatus !== "active" && stripeStatus !== "trialing") {
+          const invoiceStatus = String(
+            (subscription.latest_invoice as { status?: string } | null)?.status ?? "",
+          );
+          const clientSaysProcessing =
+            (req.body as { payment_status?: string }).payment_status === "processing";
+          // Bank/3DS still settling (or invoice already paid and Stripe is
+          // catching up): not a failure. The webhook activates the plan.
+          if (
+            stripeStatus === "incomplete" &&
+            (clientSaysProcessing || invoiceStatus === "paid")
+          ) {
+            return res.status(202).json({
+              success: true,
+              pending: true,
+              stripe_status: stripeStatus,
+            });
+          }
           logBillingPaymentError(
             "confirm-subscription",
             `subscription not active yet: ${stripeStatus}`,
           );
           return res.status(400).json({
             success: false,
-            error: BILLING_PAYMENT_UNAVAILABLE_MESSAGE,
+            error:
+              stripeStatus === "incomplete_expired"
+                ? "This checkout expired before payment. Start the subscription again."
+                : stripeStatus === "canceled"
+                  ? "This checkout was canceled. Start the subscription again."
+                  : "The payment didn't go through, so your card wasn't charged. Try again or use another card.",
             stripe_status: stripeStatus,
           });
         }

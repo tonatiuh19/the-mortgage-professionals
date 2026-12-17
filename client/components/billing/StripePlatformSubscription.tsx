@@ -29,6 +29,7 @@ import {
   usesSubscriptionAnniversaryBilling,
 } from "@/utils/billing-ui-copy";
 import { cn } from "@/lib/utils";
+import { logger } from "@/lib/logger";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import {
   clearBillingError,
@@ -66,11 +67,14 @@ function formatUsd(value: number): string {
 type SubscriptionPaymentFormProps = {
   subscriptionId: string;
   platformFeeUsd: number;
-  onSuccess: (receipt?: {
-    sent: boolean;
-    skipped?: string;
-    error?: string;
-  }) => void;
+  onSuccess: (
+    receipt?: {
+      sent: boolean;
+      skipped?: string;
+      error?: string;
+    },
+    pending?: boolean,
+  ) => void;
   onError: (message: string) => void;
 };
 
@@ -85,10 +89,11 @@ function SubscriptionPaymentForm({
   const dispatch = useAppDispatch();
   const [isPaying, setIsPaying] = useState(false);
   const [ready, setReady] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const syncAfterPayment = useCallback(async () => {
+  const syncAfterPayment = useCallback(async (paymentStatus?: string) => {
     const result = await dispatch(
-      confirmStripeSubscription(subscriptionId),
+      confirmStripeSubscription({ subscriptionId, paymentStatus }),
     ).unwrap();
     await Promise.all([
       dispatch(fetchBillingConfig()).unwrap(),
@@ -96,7 +101,7 @@ function SubscriptionPaymentForm({
       dispatch(fetchBillingQuota()).unwrap(),
       dispatch(fetchBillingAccess()).unwrap(),
     ]);
-    return result.receipt_email;
+    return { receipt: result.receipt_email, pending: Boolean(result.pending) };
   }, [dispatch, subscriptionId]);
 
   const handleSubscribe = async (e: React.FormEvent) => {
@@ -127,12 +132,15 @@ function SubscriptionPaymentForm({
 
       if (!piOk) {
         onError(
-          `Payment not completed (status: ${paymentIntent?.status ?? "unknown"})`,
+          paymentIntent?.status === "requires_payment_method"
+            ? "The payment didn't go through, so your card wasn't charged. Try again or use another card."
+            : "The payment wasn't completed. Please try again.",
         );
         return;
       }
 
-      await syncAfterPayment().then((receipt) => onSuccess(receipt));
+      const { receipt, pending } = await syncAfterPayment(paymentIntent?.status);
+      onSuccess(receipt, pending);
     } catch (err: unknown) {
       onError(
         err instanceof Error
@@ -163,14 +171,28 @@ function SubscriptionPaymentForm({
         )}
       >
         <PaymentElement
-          onReady={() => setReady(true)}
+          onReady={() => {
+            setReady(true);
+            setLoadError(null);
+          }}
+          onLoadError={(event) => {
+            logger.error("Stripe PaymentElement failed to load", event.error);
+            setLoadError(
+              "The secure card form couldn't load. Check your connection or disable blockers for this page, then retry.",
+            );
+          }}
           options={STRIPE_PAYMENT_ELEMENT_OPTIONS}
         />
       </div>
+      {loadError ? (
+        <p role="alert" className="text-sm text-destructive">
+          {loadError}
+        </p>
+      ) : null}
       <Button
         type="submit"
         className="gap-2"
-        disabled={!stripe || !elements || !ready || isPaying}
+        disabled={!stripe || !elements || !ready || isPaying || Boolean(loadError)}
       >
         {isPaying ? (
           <>
@@ -237,6 +259,8 @@ export function StripePlatformSubscription({ hideHeader = false }: Props) {
     isLoadingConfig,
     error,
     overdue,
+    subscriptionNeedsStart,
+    subscriptionPending,
   } = useAppSelector((s) => s.billing);
   const [localError, setLocalError] = useState<string | null>(null);
   const [localNotice, setLocalNotice] = useState<string | null>(null);
@@ -289,7 +313,7 @@ export function StripePlatformSubscription({ hideHeader = false }: Props) {
       if (forceNew) {
         autoSetupAttempted.current = true;
       }
-      dispatch(createStripeSubscriptionSetup(forceNew));
+      dispatch(createStripeSubscriptionSetup({ forceNew }));
     },
     [dispatch],
   );
@@ -338,7 +362,9 @@ export function StripePlatformSubscription({ hideHeader = false }: Props) {
       !autoSetupAttempted.current
     ) {
       autoSetupAttempted.current = true;
-      startSetup(false);
+      // Only resume an open checkout: opening the page must never create a
+      // Stripe subscription (each one opens a $ invoice that later expires).
+      dispatch(createStripeSubscriptionSetup({ resumeOnly: true }));
     }
   }, [
     config?.stripeEnabled,
@@ -348,7 +374,7 @@ export function StripePlatformSubscription({ hideHeader = false }: Props) {
     isSubscriptionSetupLoading,
     suppressAutoSubscribe,
     overdue,
-    startSetup,
+    dispatch,
   ]);
 
   if (isLoadingConfig || !config) {
@@ -514,16 +540,36 @@ export function StripePlatformSubscription({ hideHeader = false }: Props) {
             subscription — no new subscription is needed.
           </p>
         </div>
-      ) : suppressAutoSubscribe &&
+      ) : subscriptionPending ? (
+        <div
+          role="status"
+          className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-primary/30 bg-primary/5 px-6 py-10 text-center"
+        >
+          <Loader2 className="h-5 w-5 animate-spin text-primary" />
+          <p className="text-sm font-medium text-foreground">
+            Payment received — your bank is still confirming it.
+          </p>
+          <p className="text-sm text-muted-foreground">
+            Your plan activates automatically as soon as it clears. You
+            don&apos;t need to pay again.
+          </p>
+        </div>
+      ) : (subscriptionNeedsStart || suppressAutoSubscribe) &&
         !subscriptionSetup &&
         !isSubscriptionSetupLoading ? (
         <div className="flex flex-col items-center justify-center gap-4 rounded-lg border border-dashed border-border/80 px-6 py-12 text-center">
           <p className="text-sm text-muted-foreground">
-            Test reset complete. Start a fresh subscription checkout when
-            you&apos;re ready.
+            {suppressAutoSubscribe
+              ? "Test reset complete. Start a fresh subscription checkout when you're ready."
+              : "Start your subscription to open the secure card form. Nothing is charged until you confirm."}
           </p>
-          <Button type="button" onClick={() => startSetup(false)}>
-            Start subscription checkout
+          <Button
+            type="button"
+            className="gap-2"
+            onClick={() => startSetup(false)}
+          >
+            <ShieldCheck className="h-4 w-4" />
+            Start subscription · {formatUsd(platformFee)}/mo
           </Button>
         </div>
       ) : isSubscriptionSetupLoading ||
@@ -545,7 +591,8 @@ export function StripePlatformSubscription({ hideHeader = false }: Props) {
           <SubscriptionPaymentForm
             subscriptionId={subscriptionId}
             platformFeeUsd={platformFee}
-            onSuccess={(receipt) => {
+            onSuccess={(receipt, pending) => {
+              if (pending) return; // the pending panel explains what happens next
               setJustSubscribed(true);
               if (receipt?.sent) {
                 setLocalNotice(

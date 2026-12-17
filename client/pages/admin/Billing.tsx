@@ -41,6 +41,7 @@ import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import {
   clearLastFulfillment,
   confirmStripePayment,
+  confirmStripeSubscription,
   fetchBillingAccess,
   fetchBillingConfig,
   fetchBillingQuota,
@@ -101,6 +102,8 @@ const Billing = () => {
   const packFromUrl = searchParams.get("pack");
   const redirectPaymentIntent = searchParams.get("payment_intent");
   const redirectStatus = searchParams.get("redirect_status");
+  // confirmPayment's return_url for the platform subscription (3DS / bank redirect).
+  const isSubscriptionRedirect = searchParams.get("subscription") === "success";
 
   const showInternalEconomics = showBillingInternalEconomics(config);
 
@@ -144,12 +147,37 @@ const Billing = () => {
   }, [scrollTopUp, config?.stripeEnabled]);
 
   useEffect(() => {
+    if (!isSubscriptionRedirect || !redirectPaymentIntent) return;
+    const settle = () => {
+      setSearchParams({}, { replace: true });
+      dispatch(fetchBillingConfig());
+      dispatch(fetchBillingAccess());
+      dispatch(fetchBillingQuota());
+    };
+    if (redirectStatus === "succeeded" || redirectStatus === "processing") {
+      dispatch(
+        confirmStripeSubscription({ paymentStatus: redirectStatus }),
+      ).finally(settle);
+    } else {
+      settle();
+    }
+  }, [
+    isSubscriptionRedirect,
+    redirectPaymentIntent,
+    redirectStatus,
+    dispatch,
+    setSearchParams,
+  ]);
+
+  useEffect(() => {
+    if (isSubscriptionRedirect) return;
     if (!redirectPaymentIntent || redirectStatus !== "succeeded") return;
     dispatch(confirmStripePayment(redirectPaymentIntent)).finally(() => {
       setSearchParams({ topup: "1", payment: "success" }, { replace: true });
       if (showUsageDashboard) dispatch(fetchBillingUsage());
     });
   }, [
+    isSubscriptionRedirect,
     redirectPaymentIntent,
     redirectStatus,
     dispatch,
@@ -262,11 +290,60 @@ const Billing = () => {
           stripeEnabled={config?.stripeEnabled}
         />
 
+        {config?.stripeEnabled &&
+        !config.stripeSubscriptionActive &&
+        access?.level?.startsWith("subscription_") ? (
+          <motion.div
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            role="alert"
+            className="relative overflow-hidden rounded-2xl border border-destructive/30 bg-gradient-to-br from-destructive/10 via-card to-card p-5 shadow-sm"
+          >
+            <div className="pointer-events-none absolute -right-8 -top-8 h-32 w-32 rounded-full bg-destructive/20 blur-3xl" />
+            <div className="relative flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-3">
+                <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-destructive" />
+                <div className="space-y-1">
+                  <p className="font-semibold text-foreground">
+                    {access.headline}
+                  </p>
+                  <p className="text-sm text-muted-foreground">{access.detail}</p>
+                </div>
+              </div>
+              <Button
+                className="w-full gap-2 sm:w-auto"
+                onClick={() =>
+                  document
+                    .getElementById("billing-subscription")
+                    ?.scrollIntoView({ behavior: "smooth", block: "start" })
+                }
+              >
+                <CreditCard className="h-4 w-4" />
+                Subscribe now
+              </Button>
+            </div>
+          </motion.div>
+        ) : null}
+
         <div className="flex flex-wrap items-center gap-2">
           {config ? (
             <>
+              {config.stripeEnabled ? (
+                <Badge
+                  variant={
+                    config.stripeSubscriptionActive ? "default" : "destructive"
+                  }
+                >
+                  Subscription:{" "}
+                  {config.stripeSubscriptionActive
+                    ? config.stripeSubscriptionStatus === "trialing"
+                      ? "Free trial"
+                      : "Active"
+                    : "Not active"}
+                </Badge>
+              ) : null}
               <Badge variant={modeBadgeVariant(config.billingQuotaMode)}>
-                Billing: {formatQuotaModeLabel(config.billingQuotaMode)}
+                Usage limits: {formatQuotaModeLabel(config.billingQuotaMode)}
               </Badge>
               {config.billingQuotaMode === "off" ? (
                 <span className="text-xs text-muted-foreground">

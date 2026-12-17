@@ -333,15 +333,17 @@ export function computeBillingAccessState(
       break;
     case "subscription_restricted":
       headline = "Billing action required";
-      detail =
-        graceKind === "onboarding" || input.onboardingStartedAt
+      detail = !blocksEnforcement
+        ? "Grace period ended. Enforcement is off, so nothing is blocked yet — subscribe to keep your account in good standing."
+        : graceKind === "onboarding" || input.onboardingStartedAt
           ? "Grace period ended. Subscribe to restore outbound SMS, email, broadcasts, and other metered features."
           : "Grace period ended. Cost-generating features are paused until your platform payment is resolved.";
       break;
     case "subscription_suspended":
       headline = "Account suspended";
-      detail =
-        "Resolve platform billing to restore full access. Read-only mode is active for your team.";
+      detail = blocksEnforcement
+        ? "Resolve platform billing to restore full access. Read-only mode is active for your team."
+        : "No active platform subscription. Enforcement is off, so your team isn't blocked yet — subscribe to keep your account in good standing.";
       stillWorks.push("Billing & top-up page remains available");
       break;
     default:

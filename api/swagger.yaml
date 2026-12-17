@@ -732,11 +732,27 @@ paths:
     post:
       tags: [billing]
       summary: POST /billing/stripe/confirm-subscription
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                subscription_id:
+                  type: string
+                  description: Defaults to the tenant's own subscription (e.g. after a 3DS redirect)
+                payment_status:
+                  type: string
+                  description: PaymentIntent status seen by the client (e.g. "processing")
       responses:
         '403':
-          description: Platform owners only
+          description: Platform owners only, or subscription not created by this app for this tenant
         '200':
-          description: Successful response
+          description: Subscription active
+        '202':
+          description: Payment still settling (pending true); the webhook activates the plan
+        '400':
+          description: Payment declined or checkout expired
   /billing/stripe/packs:
     get:
       tags: [billing]
@@ -804,11 +820,25 @@ paths:
     post:
       tags: [billing]
       summary: POST /billing/stripe/subscription-setup
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                force_new:
+                  type: boolean
+                  description: Cancel an unpaid attempt and open a fresh checkout
+                resume_only:
+                  type: boolean
+                  description: Page load — reuse an open checkout but never create a subscription
       responses:
         '403':
           description: Platform owners only
         '200':
-          description: Successful response
+          description: client_secret for an open checkout, already_active, or needs_start (resume_only with nothing to resume)
+        '409':
+          description: A renewal invoice is overdue; pay it instead
   /billing/stripe/top-up-options:
     get:
       tags: [billing]
