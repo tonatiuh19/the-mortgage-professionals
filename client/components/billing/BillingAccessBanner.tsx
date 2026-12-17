@@ -8,7 +8,7 @@ import {
   ShieldAlert,
   Sparkles,
 } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { useBillingAccess } from "@/hooks/useBillingAccess";
 import { formatGraceCountdown, billingTopUpPath } from "@shared/billing-access";
 import type { BillingAccessLevel } from "@shared/billing-access";
@@ -90,12 +90,15 @@ export function BillingAccessBanner({
   const { access, showWarnBanner, stripeEnabled, isPlatformOwner, config } =
     useBillingAccess();
 
+  const { pathname } = useLocation();
   const graceSeconds = useGraceCountdown(
     access?.level === "subscription_grace"
       ? (access.secondsUntilGraceEnd ?? null)
       : null,
   );
 
+  // The Billing page shows its own, richer banner.
+  if (pathname.startsWith("/admin/billing")) return null;
   if (!isPlatformOwner || !access || !showWarnBanner) return null;
   if (access.level === "healthy") return null;
   if (config?.billingUiEnabled === false) return null;
@@ -204,7 +207,16 @@ export function BillingAccessBanner({
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          {stripeEnabled &&
+          {!access.blocksCostActions &&
+          (access.level === "subscription_restricted" ||
+            access.level === "subscription_suspended") ? (
+            <Button asChild size="sm" variant="default" className="gap-1.5">
+              <Link to="/admin/billing#billing-subscription">
+                <CreditCard className="h-3.5 w-3.5" />
+                Subscribe now
+              </Link>
+            </Button>
+          ) : stripeEnabled &&
           (access.level === "quota_blocked" ||
             access.level === "subscription_restricted") ? (
             <Button asChild size="sm" variant="default" className="gap-1.5">

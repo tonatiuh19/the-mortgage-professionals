@@ -26,6 +26,22 @@ describe("access copy is honest about enforcement", () => {
     expect(s.detail).not.toMatch(/read-only/i);
     expect(s.detail).toMatch(/enforcement is off/i);
   });
+  it("warn mode: owner still gets the app-wide banner for no subscription", () => {
+    const s = computeBillingAccessState({ ...base, billingQuotaMode: "warn" } as any);
+    expect(s.showWarnBanner).toBe(true);
+  });
+  it("off/shadow mode: no banner", () => {
+    for (const mode of ["off", "shadow"]) {
+      const s = computeBillingAccessState({ ...base, billingQuotaMode: mode } as any);
+      expect(s.showWarnBanner).toBe(false);
+    }
+  });
+  it("AdminLayout mounts the billing banners", () => {
+    const layout = fs.readFileSync(path.resolve(__dirname, "../client/components/layout/AdminLayout.tsx"), "utf8");
+    for (const c of ["<BillingAccessBanner", "<BillingTeamNoticeBanner", "<BillingOverdueBar", "<BillingSuspendedWall"]) {
+      expect(layout).toContain(c);
+    }
+  });
   it("enforce mode keeps the read-only wording", () => {
     const s = computeBillingAccessState({ ...base, billingQuotaMode: "enforce" } as any);
     expect(s.blocksCostActions).toBe(true);

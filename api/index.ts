@@ -24106,7 +24106,12 @@ function computeBillingAccessState(
     (level === "subscription_grace" ||
       (level === "soft_warn" && showUsageBanners) ||
       (blocksEnforcement &&
-        (level === "quota_blocked" || level === "subscription_restricted")));
+        (level === "quota_blocked" || level === "subscription_restricted")) ||
+      // No paid subscription after grace: always tell the owner, even when
+      // enforcement is off (warn mode) and nothing is blocked yet.
+      (showUsageBanners &&
+        (level === "subscription_restricted" ||
+          level === "subscription_suspended")));
 
   let headline = "All systems normal";
   let detail = "Usage and subscription are in good standing.";

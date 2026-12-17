@@ -54,6 +54,12 @@ import { selectRolePermissionsMap } from "@/store/slices/roleSectionPermissionsS
 import { selectSectionControlsMap } from "@/store/slices/adminSectionControlsSlice";
 import { PARTNER_ROLES, ROLE_LABELS, type BrokerRole } from "@shared/api";
 import { useNavigate, useLocation } from "react-router-dom";
+import { BillingAccessBanner } from "@/components/billing/BillingAccessBanner";
+import { BillingTeamNoticeBanner } from "@/components/billing/BillingTeamNoticeBanner";
+import { BillingOverdueBar } from "@/components/billing/BillingOverdueBar";
+import { BillingOverdueInterstitial } from "@/components/billing/BillingOverdueInterstitial";
+import { BillingSuspendedWall } from "@/components/billing/BillingSuspendedWall";
+import { useBillingOverdue } from "@/hooks/useBillingOverdue";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -86,6 +92,9 @@ const AdminLayout = ({ children }: AdminLayoutProps) => {
     (state) => state.brokerAuth,
   );
   const sectionControlsMap = useAppSelector(selectSectionControlsMap);
+  const isPlatformOwner = Boolean(user?.is_platform_owner);
+  // Unpaid renewal (polled from Stripe) — platform owner only.
+  const billingOverdue = useBillingOverdue(isPlatformOwner && !!sessionToken);
   const { isLoading: isLoadingControls, isInitialized: controlsInitialized } =
     useAppSelector((s) => s.adminSectionControls);
 
@@ -740,7 +749,25 @@ const AdminLayout = ({ children }: AdminLayoutProps) => {
             </div>
           </div>
         ) : (
-          children
+          <>
+            {billingOverdue ? (
+              <BillingOverdueBar overdue={billingOverdue} />
+            ) : null}
+            <div className="px-4 pt-4 empty:hidden md:px-6">
+              {isPlatformOwner ? (
+                <BillingAccessBanner
+                  suppressSubscriptionNotices={!!billingOverdue}
+                />
+              ) : (
+                <BillingTeamNoticeBanner />
+              )}
+            </div>
+            {children}
+            {isPlatformOwner ? <BillingSuspendedWall /> : null}
+            {billingOverdue ? (
+              <BillingOverdueInterstitial overdue={billingOverdue} />
+            ) : null}
+          </>
         )}
       </main>
 
